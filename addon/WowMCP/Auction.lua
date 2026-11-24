@@ -18,6 +18,9 @@
 -- Weapons and armor can have random suffixes ("of the Bear"), each with its own stats but the same item ID, so
 -- the full scan also keeps their cheapest price per suffix, from each auction's link.
 --
+-- Shopping lists (Shopping.lua) buy here on the player's click; they have an item's auctions looked up right before
+-- (Auction.Search) and the other lookups wait while a purchase is on offer (Auction.Hold).
+--
 -- The upgrade finder (find_upgrades) searches all of it, plus quest rewards and vendors, for gear that beats what
 -- the player wears. Item tooltips show an item's price (Tooltips.lua), from here or from the online snapshot the
 -- server sends, whichever is newer.
@@ -675,8 +678,8 @@ local function Send(itemID)
 	if not sorts or (#sorts == 0 and not commodity) then sorts = commodity and {} or ITEM_SORTS end
 	current = { item = itemID, at = GetTime() }
 	table.insert(sent, GetTime())
+	if not visit.searched[itemID] then visit.count = visit.count + 1 end -- a shopping list may look one up again
 	visit.searched[itemID] = true
-	visit.count = visit.count + 1
 	visit.last = itemID -- the panel names it until the next one goes
 	C_AuctionHouse.SendSearchQuery(key, sorts, false)
 	Notify()
@@ -748,6 +751,9 @@ local function Step()
 	end
 	if Mine.Due() then return Mine.Ask() end -- one message: while the full scan comes, or before the searches
 	if Scanning() then return end
+	local urgent = visit.urgent and table.remove(visit.urgent, 1)
+	if urgent then return Send(urgent) end -- a shopping list's: it's about to offer that item
+	if Auction.held and Auction.held() then return end
 	local wanted = NextSearch()
 	if wanted then return Send(wanted.item) end
 	Finished()
@@ -779,6 +785,27 @@ function WantScan()
 	StepNow()
 	return true
 end
+
+-- For Shopping.lua. Search: this item's auctions next, however recent its price (false away from the auction
+-- house); the answer comes with the search events, like any other's. Hold: the other lookups wait while fn() says
+-- so (a purchase is on offer, and its click needs the game's one message at a time). Safe: whether a message of
+-- ours may go out now.
+function Auction.Search(itemID)
+	if not visit then return false end
+	visit.urgent = visit.urgent or {}
+	for _, queued in ipairs(visit.urgent) do
+		if queued == itemID then return true end
+	end
+	table.insert(visit.urgent, itemID)
+	StepNow()
+	return true
+end
+
+function Auction.Hold(fn)
+	Auction.held = fn
+end
+
+Auction.Safe = Safe
 
 local function Result(itemID, read, arg)
 	local ok, entry = pcall(read, arg)
@@ -2268,6 +2295,10 @@ local function Now()
 				or string.format("%d price%s left", q.left, q.left == 1 and "" or "s")), done, COLORS.paused
 		end
 		if scan then return "Full scan: asking the game…", 0, COLORS.scan end
+		if not current and Auction.held and Auction.held() then
+			return string.format("Waiting for your shopping list's Buy button · %d price%s left", q.left,
+				q.left == 1 and "" or "s"), done, COLORS.paused
+		end
 		local parts = {}
 		if q.ai.all > 0 then parts[#parts + 1] = string.format("watched %d/%d", q.ai.done, q.ai.all) end
 		if q.bags.all > 0 then parts[#parts + 1] = string.format("bags %d/%d", q.bags.done, q.bags.all) end

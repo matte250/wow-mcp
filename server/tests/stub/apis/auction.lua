@@ -34,6 +34,23 @@
 -- fonts per state, its label's width, mouse scripts while disabled. client.ClickFullScan is the player's click
 -- on it, which like the client's only gets through while the button shows and is enabled.
 --
+-- Buying (Shopping.lua). PlaceBid and StartCommoditiesPurchase need a hardware event (HasRestrictions in
+-- AuctionHouseDocumentation.lua): the player's own click, here client.hardware, which only client.Click sets
+-- (stub/apis/shopping.lua). Without one the call is forbidden as in the client: nothing is sent, the game says so
+-- (ADDON_ACTION_FORBIDDEN) and client.ah.forbidden lists it. Each purchase message goes through the throttled
+-- channel; client.ah.purchases lists them: { kind ("bid", "start", "confirm"), item or auction, quantity or
+-- amount, at, mode, hardware }. As Blizzard's own window buys (Blizzard_AuctionHouseFrame.lua, its BuyDialog):
+--   * A buyout is PlaceBid with an auction ID a search result gave (a row's: auctions alike share a row, which
+--     shows another auction's ID once one is bought, assumed) and its buyout. AUCTION_HOUSE_PURCHASE_COMPLETED
+--     follows with the ID, or AUCTION_HOUSE_SHOW_ERROR if the auction is gone, costs more, or is the player's.
+--   * A commodity purchase is quoted first: StartCommoditiesPurchase(itemID, quantity) brings
+--     COMMODITY_PRICE_UPDATED with the unit price (the average) and the total of the cheapest that many the
+--     player doesn't own, or COMMODITY_PRICE_UNAVAILABLE if there aren't that many. ConfirmCommoditiesPurchase
+--     with the same item and quantity then buys at the quote (it needs no hardware event), and
+--     COMMODITY_PURCHASE_SUCCEEDED follows, or COMMODITY_PURCHASE_FAILED if the listings changed since
+--     (assumed). CancelCommoditiesPurchase drops the quote.
+-- The money goes at once (PLAYER_MONEY); the items come by mail, here client.ah.bought: { item, count, paid }.
+--
 -- The player's own auctions (client.ah.owned): QueryOwnedAuctions goes through the throttled channel like a search,
 -- and OWNED_AUCTIONS_UPDATED comes with the answer; the client then has the list as it was then (GetNumOwnedAuctions,
 -- GetOwnedAuctionInfo, as documented). Commodities give the time left in seconds, other items a time left band
@@ -90,6 +107,10 @@ client.ah = {
 	ownedList = {},    -- what the client has from the last answer: { id, ..., left }
 	ownedQueries = {}, -- every QueryOwnedAuctions: { at, by, mode, sorts }
 	nextID = 7100,
+	purchases = {}, -- every purchase message asked for
+	forbidden = {}, -- purchase calls made without a hardware event: never sent
+	bought = {},    -- what was bought: { item, count, paid }
+	quote = nil,    -- the commodity purchase quoted and not yet confirmed: { item, quantity, total }
 }
 
 Enum.AuctionHouseSortOrder = { Price = 0, Name = 1, Level = 2, Bid = 3, Buyout = 4, TimeRemaining = 5 }
@@ -216,6 +237,13 @@ local function Search(key, sorts, by)
 		queued = #client.ah.messages > 0 })
 	Throttled(function()
 		local listing = Listing(itemID)
+		-- Each row of other items has its auction's ID, to buy it by.
+		for _, r in ipairs(listing.commodity and {} or listing.results) do
+			if not r.id then
+				r.id = client.ah.nextID
+				client.ah.nextID = client.ah.nextID + 1
+			end
+		end
 		client.ah.results[itemID] = Copy(listing.results)
 		if listing.commodity then
 			client.Fire("COMMODITY_SEARCH_RESULTS_UPDATED", itemID)
@@ -506,7 +534,122 @@ local function Results(itemID)
 	return client.ah.results[itemID] or {}
 end
 
+---------------------------------------------------------------------------
+-- Buying
+---------------------------------------------------------------------------
+
+-- Whether the player's own click is behind this call; if not, it's forbidden and nothing is sent.
+local function Hardware(name)
+	if client.hardware then return true end
+	table.insert(client.ah.forbidden, name)
+	client.Fire("ADDON_ACTION_FORBIDDEN", "WowMCP", name)
+	return false
+end
+
+local function Pay(itemID, count, paid)
+	client.stats.money = client.stats.money - paid
+	table.insert(client.ah.bought, { item = itemID, count = count, paid = paid })
+	client.Fire("PLAYER_MONEY")
+end
+
+local function PlaceBid(auctionID, amount)
+	assert(type(auctionID) == "number" and type(amount) == "number", "bad arguments")
+	if not Hardware("C_AuctionHouse.PlaceBid()") then return end
+	table.insert(client.ah.purchases, { kind = "bid", auction = auctionID, amount = amount, at = client.now, mode = Mode() })
+	Throttled(function()
+		for itemID, listing in pairs(client.ah.listings) do
+			for i, r in ipairs(listing.commodity and {} or listing.results) do
+				if r.id == auctionID then
+					if r.own or not r.buyout or amount < r.buyout or client.stats.money < r.buyout then break end
+					r.quantity = r.quantity - 1
+					if r.quantity == 0 then
+						table.remove(listing.results, i)
+					else
+						r.id = client.ah.nextID
+						client.ah.nextID = client.ah.nextID + 1
+					end
+					Pay(itemID, 1, r.buyout)
+					client.Fire("AUCTION_HOUSE_PURCHASE_COMPLETED", auctionID)
+					return
+				end
+			end
+		end
+		client.Fire("AUCTION_HOUSE_SHOW_ERROR", 1)
+	end, "addon")
+end
+
+-- The cheapest `quantity` of a commodity the player doesn't own, as listed now: rows { row, take }, the total; nil
+-- if there aren't that many.
+local function Cheapest(itemID, quantity)
+	local listing = Listing(itemID)
+	local rows = {}
+	for _, r in ipairs(listing.commodity and listing.results or {}) do
+		if r.quantity - (r.own or 0) > 0 then rows[#rows + 1] = r end
+	end
+	table.sort(rows, function(a, b) return a.price < b.price end)
+	local taken, total, left = {}, 0, quantity
+	for _, r in ipairs(rows) do
+		local take = math.min(left, r.quantity - (r.own or 0))
+		if take > 0 then
+			taken[#taken + 1] = { row = r, take = take }
+			total, left = total + take * r.price, left - take
+		end
+	end
+	if left > 0 or quantity < 1 then return nil end
+	return taken, total
+end
+
+local function StartCommoditiesPurchase(itemID, quantity)
+	assert(type(itemID) == "number" and type(quantity) == "number", "bad arguments")
+	if not Hardware("C_AuctionHouse.StartCommoditiesPurchase()") then return end
+	table.insert(client.ah.purchases, { kind = "start", item = itemID, quantity = quantity, at = client.now, mode = Mode() })
+	Throttled(function()
+		local taken, total = Cheapest(itemID, quantity)
+		if not taken then
+			client.ah.quote = nil
+			client.Fire("COMMODITY_PRICE_UNAVAILABLE")
+			return
+		end
+		client.ah.quote = { item = itemID, quantity = quantity, total = total }
+		client.Fire("COMMODITY_PRICE_UPDATED", total / quantity, total)
+	end, "addon")
+end
+
+local function ConfirmCommoditiesPurchase(itemID, quantity)
+	assert(type(itemID) == "number" and type(quantity) == "number", "bad arguments")
+	table.insert(client.ah.purchases, { kind = "confirm", item = itemID, quantity = quantity, at = client.now, mode = Mode(),
+		hardware = client.hardware == true })
+	Throttled(function()
+		local quote = client.ah.quote
+		client.ah.quote = nil
+		local taken, total = Cheapest(itemID, quantity)
+		if not (quote and taken and quote.item == itemID and quote.quantity == quantity and quote.total == total
+			and client.stats.money >= total) then
+			client.Fire("COMMODITY_PURCHASE_FAILED")
+			return
+		end
+		local listing = Listing(itemID)
+		for _, t in ipairs(taken) do
+			t.row.quantity = t.row.quantity - t.take
+			if t.row.quantity == 0 then
+				for i, r in ipairs(listing.results) do
+					if r == t.row then
+						table.remove(listing.results, i)
+						break
+					end
+				end
+			end
+		end
+		Pay(itemID, quantity, total)
+		client.Fire("COMMODITY_PURCHASE_SUCCEEDED")
+	end, "addon")
+end
+
 C_AuctionHouse = {
+	PlaceBid = PlaceBid,
+	StartCommoditiesPurchase = StartCommoditiesPurchase,
+	ConfirmCommoditiesPurchase = ConfirmCommoditiesPurchase,
+	CancelCommoditiesPurchase = function() client.ah.quote = nil end,
 	MakeItemKey = function(itemID, itemLevel, itemSuffix, battlePetSpeciesID)
 		return { itemID = itemID, itemLevel = itemLevel or 0, itemSuffix = itemSuffix or 0, battlePetSpeciesID = battlePetSpeciesID or 0 }
 	end,
@@ -552,7 +695,7 @@ C_AuctionHouse = {
 	GetItemSearchResultInfo = function(key, i)
 		local r = Results(key.itemID)[i]
 		if not r then return nil end
-		return { itemKey = key, owners = {}, totalNumberOfOwners = 1, timeLeft = 2, auctionID = 2000 + i, quantity = r.quantity,
+		return { itemKey = key, owners = {}, totalNumberOfOwners = 1, timeLeft = 2, auctionID = r.id or 2000 + i, quantity = r.quantity,
 			containsOwnerItem = r.own == true, containsAccountItem = false, containsSocketedItem = false,
 			minBid = r.bid, bidAmount = nil, buyoutAmount = r.buyout }
 	end,
