@@ -111,6 +111,15 @@ list_visuals first, update one by its name rather than add another, and give it 
 version, e.g. {item:2318:Light Leather}: the chat shows it as an item link with its icon, which \
 they can click. Their bags and bank (get_inventory), recipes, vendors, quest rewards and \
 get_item_details give item IDs. Items you have no ID for stay plain text.
+- Write each quest you name the same way, as {quest:<id>} or {quest:<id>:<name>}, e.g. \
+{quest:1053:In the Name of the Light}: the chat shows it as a quest link they can click. Their \
+quest log (get_quest_log) and the quest lookups give quest IDs, and a quest's Wowhead address has \
+it (quest=<id>). Quests you have no ID for stay plain text.
+- And each spell, talent or recipe you name, as {spell:<id>} or {spell:<id>:<name>}, e.g. \
+{spell:13549:Serpent Sting}: the chat shows it as a spell link with its icon. Each rank has an ID \
+of its own. get_spells, get_talents, get_known_recipes and get_spell_details give spell IDs, and a \
+spell's Wowhead address has it (spell=<id>). Spells you have no ID for stay plain text. Nothing \
+else has markup like this.
 - Use the wow tools to look at their game (location, character, quests, bags, ...) when the \
 answer depends on it, instead of asking.
 - When the answer involves places, mark them with show_on_map (nearest_first for "closest" \
@@ -328,14 +337,14 @@ def _pack(pieces: list[str], width: int) -> list[str]:
     return lines
 
 
-# While an answer is split into lines, each item ({item:...}) stands in as one word of the same length,
-# so no split falls inside one.
+# While an answer is split into lines, each item, quest or spell ({item:...}, {quest:...}, {spell:...}) stands in
+# as one word of the same length, so no split falls inside one.
 ITEM_START, ITEM_REST = "\ue000", "\ue001"
 
 
 def _hide_items(text: str) -> tuple[str, list[str]]:
-    items = item_text.ITEM.findall(text)
-    return item_text.ITEM.sub(lambda m: ITEM_START + ITEM_REST * (len(m[0]) - 1), text), items
+    items = item_text.TOKEN.findall(text)
+    return item_text.TOKEN.sub(lambda m: ITEM_START + ITEM_REST * (len(m[0]) - 1), text), items
 
 
 def _show_items(lines: list[str], items: list[str]) -> list[str]:
@@ -351,8 +360,8 @@ def _show_items(lines: list[str], items: list[str]) -> list[str]:
 def chat_lines(text: str, width: int = LINE_WIDTH, limit: int = MAX_LINES) -> list[str]:
     """An answer as at most `limit` chat messages of at most `width` characters: plain text, a
     message per paragraph or list item, long ones split between sentences, and cut short with
-    "…" if it's still too long. Items ({item:...}) are never split; one longer than a line gets
-    a line of its own."""
+    "…" if it's still too long. Items, quests and spells ({item:...}, {quest:...}, {spell:...}) are
+    never split; one longer than a line gets a line of its own."""
     text, items = _hide_items(plain_text(text))
     whole = any(len(item) > width for item in items)
     lines = []

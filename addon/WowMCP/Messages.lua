@@ -214,6 +214,8 @@ ns.RegisterCommand("messages", "/mcp messages - repeat the last messages from yo
 -- values; a text. The stack scrolls as a whole when it's taller than the window can be, and a long
 -- table scrolls its own rows, so its header and totals stay in view. The last few visuals are kept to
 -- flip back through. A new visual opens the window; a /reload doesn't open it for one already seen.
+-- Minimized (the minus by the close button), the window is only its title, out of the way but still there:
+-- a dot by the title says a named one changed meanwhile, and a new visual the player asked for opens it again.
 --
 -- Visuals with a name (a tracker, a flip or crafting list) are long-lasting: each has a tab of its own
 -- at the window's top, next to one for the temporary ones, until it's removed; a new version replaces it in
@@ -233,7 +235,9 @@ do
 	local MIN_COLUMN, MAX_COLUMN = 30, 240
 	local MIN_WIDTH, MAX_WIDTH = 240, 1000
 	local TEXT_WIDTH, LIST_WIDTH, BULLET = 360, 520, 14
-	local BUTTONS, CLOSE = 92, 24   -- room the top right takes: previous, count, next and close; close alone
+	-- Room the top right takes: previous, count, next, minimize and close; minimize and close alone.
+	local BUTTONS, CLOSE = 108, 40
+	local MIN_TITLE = 320           -- the most of the title a minimized window shows
 	local BAR, BAR_GAP, MIN_THUMB = 8, 4, 12
 	-- Table rows shown at once; the player can drag the window's corner for more or fewer.
 	local ROWS, MIN_ROWS, MOST_ROWS = 15, 3, 30
@@ -267,7 +271,8 @@ do
 	local bars = {}    -- the scroll bars: their drags end when the window goes
 	local Layout
 
-	-- WowMCPDB.visualWindow: { point, relativePoint, x, y, rows (a table shows at once), open, showing (the id of
+	-- WowMCPDB.visualWindow: { point, relativePoint, x, y, rows (a table shows at once), open, min (minimized: only
+	-- its title shows), showing (the id of
 	-- the temporary one on show, or last on show), tab (the name of the named one on show), updated = { [name] = true
 	-- for news the player hasn't looked at }, refreshing = { [name] = { at, id (of the version then), session, post,
 	-- acked, step } } }.
@@ -471,12 +476,13 @@ do
 		return raw
 	end
 
-	-- Whether a value shows items the client is still loading (ns.ItemText asked for them).
+	-- Whether a value shows items or quests the client is still loading (ns.ItemText asked for them).
 	local function Waiting(value)
 		local ids = {}
 		if type(value) == "table" then
 			ids[1] = value.id
 		elseif type(value) == "string" then
+			if ns.QuestsLoading(value) then return true end
 			for id in value:gmatch("{item:(%d+)") do ids[#ids + 1] = tonumber(id) end
 		end
 		for _, id in ipairs(ids) do
@@ -1408,7 +1414,7 @@ do
 			if tabbed then
 				f.Next:SetPoint("RIGHT", f.Title, "RIGHT", PAGES, 0)
 			else
-				f.Next:SetPoint("RIGHT", f.Close, "LEFT", 0, 0)
+				f.Next:SetPoint("RIGHT", f.Min, "LEFT", -2, 0)
 			end
 		end
 		local refresh = v.refresh ~= nil
@@ -1460,8 +1466,31 @@ do
 			GameTooltip:Show()
 		end)
 		close:SetScript("OnLeave", function(self) HideTip(self) end)
+		-- A minus to minimize it to its title, a plus to bring it back: like the plan window's.
+		f.Min = CreateFrame("Button", nil, f)
+		f.Min:SetSize(14, 14)
+		f.Min:SetPoint("RIGHT", close, "LEFT", -2, 0)
+		f.Min:SetNormalTexture("Interface\\Buttons\\UI-MinusButton-Up")
+		f.Min:SetHighlightTexture("Interface\\Buttons\\UI-PlusButton-Hilight", "ADD")
+		f.Min:SetScript("OnClick", function() Visuals.Minimize() end)
+		f.Min:SetScript("OnEnter", function(self)
+			Tip(self)
+			if Saved().min then
+				GameTooltip:SetText("Show it all again", 1, 1, 1)
+			else
+				GameTooltip:SetText("Minimize: only the title stays", 1, 1, 1)
+				GameTooltip:AddLine("Something new you asked your AI for opens it again.", HINT[1], HINT[2], HINT[3], true)
+			end
+			GameTooltip:Show()
+		end)
+		f.Min:SetScript("OnLeave", function(self) HideTip(self) end)
+		-- By a minimized window's title: a named one changed since.
+		f.News = f:CreateTexture(nil, "OVERLAY")
+		f.News:SetSize(TAB.dot, TAB.dot)
+		f.News:SetColorTexture(1, 0.82, 0, 1)
+		f.News:Hide()
 		f.Next = PageButton(f, "NextPage", 1, "Next")
-		f.Next:SetPoint("RIGHT", close, "LEFT", 0, 0)
+		f.Next:SetPoint("RIGHT", f.Min, "LEFT", -2, 0)
 		f.Count = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
 		f.Count:SetPoint("RIGHT", f.Next, "LEFT", -1, 0)
 		f.Prev = PageButton(f, "PrevPage", -1, "Previous")
@@ -1578,6 +1607,27 @@ do
 		block.prepared = true
 	end
 
+	-- The window minimized: its title, the dot for news, and the buttons to bring it back or close it.
+	local function LayoutMinimized(f, v)
+		for _, tab in ipairs(f.Tabs) do tab:Hide() end
+		for _, part in ipairs({ f.Prev, f.Next, f.Count, f.Refresh, f.Subtitle, f.Bar }) do part:Hide() end
+		if f.Confirm then f.Confirm:Hide() end
+		if hovered then hovered.leave(hovered) end
+		local title = ns.ItemText(v.title)
+		local news = next(ByName("updated")) ~= nil
+		local width = math.max(MIN_WIDTH - 2 * PAD - CLOSE, math.min(MIN_TITLE, math.ceil(Measure("title", title))))
+		f.Title:ClearAllPoints()
+		f.Title:SetPoint("TOPLEFT", f, "TOPLEFT", PAD, -5)
+		f.Title:SetWidth(width)
+		f.Title:SetText(title)
+		f.News:SetShown(news)
+		if news then
+			f.News:ClearAllPoints()
+			f.News:SetPoint("RIGHT", f.Min, "LEFT", -5, 0)
+		end
+		f:SetSize(PAD + width + (news and TAB.dot + 9 or 4) + CLOSE, 24)
+	end
+
 	-- Shows the visual on show as the player has it: each block in turn, the stack scrolled, the size theirs.
 	function Layout()
 		local saved, v = Saved(), current
@@ -1588,13 +1638,20 @@ do
 		window = window or CreateWindow()
 		local f = window
 		f:Show()
-		-- What's on show is what a /reload shows; a named one's news has been seen.
+		-- What's on show is what a /reload shows; a named one's news has been seen, unless it's minimized.
 		if v.name then
 			saved.tab = v.name
-			ByName("updated")[v.name] = nil
+			if not saved.min then ByName("updated")[v.name] = nil end
 		else
 			saved.tab, saved.showing = nil, v.id
 		end
+		local min = saved.min == true
+		f.Min:SetNormalTexture(min and "Interface\\Buttons\\UI-PlusButton-Up" or "Interface\\Buttons\\UI-MinusButton-Up")
+		f.Scroll:SetShown(not min)
+		f.Footer:SetShown(not min)
+		f.Grip:SetShown(not min)
+		if min then return LayoutMinimized(f, v) end
+		f.News:Hide()
 		local view = View(v)
 
 		-- As wide as the widest block wants (or as the player made it), but no narrower than any can be; wider for
@@ -1710,7 +1767,7 @@ do
 	function Visuals.Open(v)
 		if not v then return end
 		current = v
-		Saved().open = true
+		Saved().open, Saved().min = true, nil
 		HideTip()
 		Layout()
 	end
@@ -1726,7 +1783,16 @@ do
 			current = visuals[n]
 		end
 		current = current or FindNamed(Saved().tab, true) or Recent() or named[1]
-		Saved().open = true
+		Saved().open, Saved().min = true, nil
+		Layout()
+	end
+
+	-- Minimizes the window to its title, or brings it back: it stays where it is, and what it shows is kept.
+	function Visuals.Minimize()
+		if not (window and window:IsShown()) then return ns.Print("The window isn't open. /mcp visuals show opens it.") end
+		local saved = Saved()
+		saved.min = not saved.min or nil
+		HideTip()
 		Layout()
 	end
 
@@ -1766,7 +1832,7 @@ do
 
 	-- The mouse wheel over the stack.
 	function Visuals.Scroll(delta)
-		if not (current and window and window:IsShown()) then return end
+		if not (current and window and window:IsShown()) or Saved().min then return end
 		local view = View(current)
 		view.scroll = (tonumber(view.scroll) or 0) - (tonumber(delta) or 0) * SCROLL_STEP * ROW
 		Layout()
@@ -1950,7 +2016,7 @@ do
 	-- The named visuals in the payload, in their tabs' order; ones the player removed stay out until a newer
 	-- version comes. A new version that came because the player asked (anything but the bridge's own refreshes)
 	-- is returned as news, the newest first; one that came on its own puts a dot on its tab instead, unless it's
-	-- the one on show (then it's simply on show, in place).
+	-- the one on show in a window that isn't minimized (then it's simply on show, in place).
 	local function ReceiveNamed(payload, seen, had)
 		local list, sent, news = {}, {}, nil
 		local removed, updated, refreshing = WowMCPDB.visualRemoved or {}, ByName("updated"), ByName("refreshing")
@@ -1964,7 +2030,7 @@ do
 						refreshing[v.name] = nil
 						if not v.auto then
 							if not news or v.id > news.id then news = v end
-						elseif not (current and current.name == v.name) then
+						elseif Saved().min or not (current and current.name == v.name) then
 							updated[v.name] = true
 						end
 					end
@@ -2019,7 +2085,7 @@ do
 		local was, before = window and window:IsShown(), current
 		if newest then
 			current = newest
-			saved.open = true
+			saved.open, saved.min = true, nil
 		elseif current then -- its newest version, else (gone) the temporary one last on show
 			current = (current.name and FindNamed(current.name, true) or Find(current.id)) or Recent()
 		else -- after a /reload: what was on show
@@ -2034,8 +2100,8 @@ do
 		end
 	end
 
-	local USAGE = "/mcp visuals [show, hide, clear, <n>] - the tables and lists from your AI: list them, show or hide "
-		.. "their window, remove the recent ones, show number n. Ones your AI keeps under tabs: /mcp visuals <name> "
+	local USAGE = "/mcp visuals [show, hide, minimize, clear, <n>] - the tables and lists from your AI: list them, show "
+		.. "or hide their window, minimize it to its title (and back), remove the recent ones, show number n. Ones your AI keeps under tabs: /mcp visuals <name> "
 		.. "shows one, remove <name>, refresh [<name>]. Click a table's header to sort by it; drag the corner to resize"
 
 	function Visuals.Command(rest)
@@ -2049,6 +2115,8 @@ do
 			Visuals.Show()
 		elseif word == "hide" then
 			Visuals.Hide()
+		elseif word == "minimize" or word == "min" then
+			Visuals.Minimize()
 		elseif word == "clear" then
 			Visuals.Clear()
 		elseif word == "recent" then

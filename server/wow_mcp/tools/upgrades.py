@@ -482,8 +482,8 @@ async def find_upgrades(
                             f"({scan.get('items') or 0} items), and later searches")
         else:
             searched.append("the auction house: no full scan yet")
-            notes.append("No auction house prices yet: the game takes a full scan when the player next opens the "
-                          "auction house.")
+            notes.append("No auction house prices yet: the player takes a full scan with the Full scan button under "
+                          "the auction house window.")
     if "quests" in wanted:
         searched.append("rewards of the quests in the log")
     if "vendors" in wanted:

@@ -156,6 +156,28 @@ def test_publish_without_the_game(addons):
     assert "map = {" in (addons / "WowMCP_S300" / "Inbox.lua").read_text()
 
 
+def test_a_payload_is_written_once(addons, monkeypatch):
+    """Every slot's Inbox.lua is another name for WowMCP/Inbox.lua's file (a payload can be big: the online auction
+    prices), a new file with every update; on a drive without hard links, copies."""
+    t = Transport(addons)
+    inbox = addons / "WowMCP" / "Inbox.lua"
+    slots = [addons / transport.slot_name(i) / "Inbox.lua" for i in range(1, transport.SLOT_COUNT + 1)]
+    for text in ("first", 'a "second"\none\\ with \x01 and \x7f1'):
+        seq = t.publish(lambda state, seq: state.update(map={"id": seq, "title": text}))
+        assert all(slot.samefile(inbox) for slot in slots) and inbox.stat().st_nlink == len(slots) + 1
+        assert f"seq = {seq}," in slots[-1].read_text()
+    assert 'title = "a \\"second\\"\\none\\\\ with \\001 and \\1271",' in inbox.read_text(), "escaped as Lua reads it"
+    assert not [p for folder in (inbox.parent, slots[0].parent) for p in folder.iterdir() if p.name.endswith(".tmp")]
+
+    def refuse(*args):
+        raise OSError("not on this drive")
+
+    monkeypatch.setattr(transport.os, "link", refuse)
+    t.publish(lambda state, seq: state.update(map={"id": seq}))
+    assert inbox.stat().st_nlink == 1 and all(slot.read_bytes() == inbox.read_bytes() for slot in slots)
+    assert "seq = 3," in slots[0].read_text() and not any(p.name.endswith(".tmp") for p in slots[0].parent.iterdir())
+
+
 def test_each_frame_waits_for_its_receipt(addons, monkeypatch):
     """With the game running, the server writes a frame only once the game has the one before, so it misses none,
     however fast they come; the first receipts after a /reload are answered with test frames until the game has

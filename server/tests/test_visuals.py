@@ -590,6 +590,64 @@ def test_opens_for_a_new_visual_and_not_again_after_a_reload(game):
     """)
 
 
+def test_minimized_its_only_the_title(game):
+    game(r"""
+        client.LoadAddon()
+        client.Wait()
+        mcp("visuals minimize")
+        assert(last():find("The window isn't open", 1, true))
+        show([==[""" + visual("Gloves", table([col("A")], [["x"]]), subtitle="Cheap ones") + r"""]==])
+        show([==[""" + kept("Auction tracker", "My auctions", refresh=REFRESH) + r"""]==])
+        local f = win()
+        local tall = f.height
+        assert(f.Scroll:IsShown() and f.Footer:IsShown() and f.Grip:IsShown() and f.Refresh:IsShown())
+        assert(f.Min.normalTexture:find("MinusButton", 1, true), f.Min.normalTexture)
+
+        -- The minus: the title, the plus and the close button are left, where the window was.
+        f.Min.OnClick(f.Min)
+        assert(open() and WowMCPDB.visualWindow.min == true and f.height == 24 and f.height < tall)
+        assert(f.Title.text == "My auctions" and tabs() == "" and f.Min.normalTexture:find("PlusButton", 1, true))
+        for _, part in ipairs({ f.Scroll, f.Footer, f.Grip, f.Refresh, f.Subtitle, f.News }) do assert(not part:IsShown()) end
+        -- The wheel does nothing, and a /reload keeps it minimized.
+        local before = WowMCPDB.namedViews["Auction tracker"].scroll
+        f.OnMouseWheel(f, -1)
+        assert(WowMCPDB.namedViews["Auction tracker"].scroll == before and f.height == 24)
+        Reload()
+        client.Wait()
+        f = win()
+        assert(open() and f.height == 24 and f.Title.text == "My auctions" and not f.Scroll:IsShown())
+
+        -- One refreshed on its own, also the one it's on: it stays minimized, with a dot by the title.
+        show([==[""" + kept("Auction tracker", "My auctions now", refresh=REFRESH, auto=True) + r"""]==])
+        assert(f.height == 24 and f.Title.text == "My auctions now" and f.News:IsShown())
+        assert(WowMCPDB.visualWindow.updated["Auction tracker"] == true)
+        -- The plus: all of it again, and its news has been seen.
+        f.Min.OnClick(f.Min)
+        assert(WowMCPDB.visualWindow.min == nil and f.height > 24 and tabs() == "Recent,[Auction tracker]", tabs())
+        assert(f.Scroll:IsShown() and f.Footer:IsShown() and f.Grip:IsShown() and f.Refresh:IsShown() and not f.News:IsShown())
+        assert(next(WowMCPDB.visualWindow.updated) == nil and f.Min.normalTexture:find("MinusButton", 1, true))
+
+        -- Something new the player asked for opens it again; so do /mcp visuals show and a name.
+        mcp("visuals min")
+        assert(f.height == 24)
+        show([==[""" + visual("Boots", table([col("A")], [["y"]])) + r"""]==])
+        assert(f.height > 24 and f.Title.text == "Boots" and f.Subtitle:IsShown() == false and f.Scroll:IsShown())
+        mcp("visuals minimize")
+        mcp("visuals show")
+        assert(f.height > 24 and WowMCPDB.visualWindow.min == nil)
+        mcp("visuals minimize")
+        mcp("visuals auction")
+        assert(f.height > 24 and f.Title.text == "My auctions now")
+        -- Hidden while minimized: shown again, it's whole.
+        mcp("visuals minimize")
+        mcp("visuals hide")
+        assert(not open())
+        mcp("visuals show")
+        assert(open() and f.height > 24)
+        noErrors()
+    """)
+
+
 def test_a_reset_server_starts_its_ids_over(game):
     game(r"""
         WowMCPDB = { visualSeen = 500, visualsCleared = 400 }
@@ -665,7 +723,7 @@ def test_commands(game):
         mcp("visuals 7")
         assert(last():find("There's no 7: there are 2.", 1, true), last())
         mcp("visuals what")
-        assert(last():find("/mcp visuals [show, hide, clear, <n>]", 1, true))
+        assert(last():find("/mcp visuals [show, hide, minimize, clear, <n>]", 1, true))
         -- /mcp table does the same; the list of commands only names /mcp visuals.
         mcp("table hide")
         assert(not open())
@@ -783,6 +841,41 @@ def test_items_still_loading_show_when_they_arrive(game):
         client.Wait(3)
         assert(column(1) == "Light Leather,Medium Leather", column(1))
         assert(rows()[2].Cells[1].Text.text:find("|cffffffffMedium Leather|r", 1, true))
+        noErrors()
+    """)
+
+
+def test_quests_and_spells_show_by_the_games_name(game):
+    game(r"""
+        client.LoadAddon()
+        client.Wait()
+        client.quests[1048].loadTime = 4 -- Into The Scarlet Monastery loads after the checks below
+        client.Publish([==[""" + visual(
+            "Scarlet {quest:1053}",
+            table([col("Quest"), col("Level", "number")], [["{quest:1048:Into the Monastery}", 42], ["{quest:1053}", 40]],
+                  sort={"column": 1}),
+            {"type": "list", "items": [{"text": "Then {quest:1048}"}]},
+            {"type": "text", "text": "Turn in {quest:1053:In the name of light} in Southshore."},
+            {"type": "list", "heading": "Train", "items": [{"text": "{spell:13549:Sting}"}]},
+        ) + r"""]==])
+        for _ = 1, 6 do
+            if open() then break end
+            client.Tick()
+        end
+        -- A quest shows by the game's name for it, in the yellow of its quest links; one that's still loading by
+        -- the name given, or its number.
+        local YELLOW = "|cffffff00"
+        assert(win().Title.text == "Scarlet " .. YELLOW .. "In the Name of the Light|r", win().Title.text)
+        assert(holder("text").Text.text == "Turn in " .. YELLOW .. "In the Name of the Light|r in Southshore.")
+        assert(column(1) == "In the Name of the Light,Into the Monastery", column(1))
+        assert(holder("list").Rows[1].Text.text == "Then " .. YELLOW .. "quest 1048|r", holder("list").Rows[1].Text.text)
+        -- Once it has loaded: the game's name, and the order by it.
+        client.Wait(10)
+        assert(column(1) == "In the Name of the Light,Into The Scarlet Monastery", column(1))
+        assert(rows()[2].Cells[1].Text.text == YELLOW .. "Into The Scarlet Monastery|r", rows()[2].Cells[1].Text.text)
+        assert(holder("list").Rows[1].Text.text == "Then " .. YELLOW .. "Into The Scarlet Monastery|r")
+        -- A spell: its icon and the game's name, in the blue of its spell links.
+        assert(holder("list", 2).Rows[1].Text.text == "|T136243:0|t |cff71d5ffSerpent Sting|r", holder("list", 2).Rows[1].Text.text)
         noErrors()
     """)
 
@@ -1094,7 +1187,7 @@ def test_commands_for_named_visuals(game):
         mcp("visuals recent")
         assert(last():find("No recent tables or lists.", 1, true))
         mcp("visuals what")
-        assert(last():find("/mcp visuals [show, hide, clear, <n>]", 1, true) and last():find("remove <name>", 1, true))
+        assert(last():find("/mcp visuals [show, hide, minimize, clear, <n>]", 1, true) and last():find("remove <name>", 1, true))
         noErrors()
     """)
 

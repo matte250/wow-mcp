@@ -24,7 +24,8 @@ reach the disk on demand (technique from [wow-ai](https://github.com/chelinho139
 
 1. `C_AddOns.LoadAddOn()` reads a load-on-demand addon's Lua from disk when it's called.
    The installer creates 300 slot addons (`WowMCP_S001`-`S300`, grouped under WowMCP in the
-   addon list). On each update the server writes the full current state into every slot.
+   addon list). On each update the server writes the full current state once, and every slot's file
+   is a hard link to it.
 2. `PlaySoundFile()` streams a long sound from disk on every play; a short one it reads once and
    keeps for the rest of the launch, and an empty file returns a handle but never plays. So a file
    that's either 8 seconds of silence or empty is a bit the addon can read again and again: play it,
@@ -177,12 +178,14 @@ Every tool that reads the game also returns the game version, so agents look thi
 | Questing (Questie) | Offered when you have the [Questie](https://github.com/Questie/Questie) addon installed for this game version; they read its database from disk. `find_npc` (by name, title, role such as trainer or flight master, faction, zone), `find_object` (herbs, chests, quest objects), `find_item` (who drops or sells an item, what it's found in, which quests reward it), `find_quest` (who starts and ends it, objectives and where their mobs and objects are, prerequisites), `find_available_quests` (quests you can pick up in your zone now, closest first: your level, race, class and finished quests are checked in game), `get_quest_log_locations` (where each quest in your log is done, as areas for `highlight_areas`, and where to turn in the finished ones). Zone-map coordinates and map IDs for `show_on_map`. Without Questie these tools aren't offered and your AI looks places up on the web as before |
 | Diagnostics | `get_status` (is the addon up to date, live updates, slots left; says when to /reload or reinstall) |
 
-At the auction house the addon takes a full scan whenever the game allows one (every 15 minutes),
-reading it a little per frame: a price for every item listed, kept per realm, also once it's gone.
+At the auction house the addon takes a full scan when you click **Full scan** under the window (or type
+`/mcp prices scan`), never by itself: the game allows one every 15 minutes, so you choose when. It's
+read a little per frame: a price for every item listed, kept per realm, also once it's gone.
 A priority list of up to 100 items (what your goals, plan and AI track, then what you could sell from
-your bags and bank) also gets the cheapest price points. When the last full scan is over 10 minutes
-old, those items are searched one at a time, at most 80 auction house messages a minute counting
-yours, and only on the Browse view, so it never changes what you see. It also reads your own auctions
+your bags and bank) also gets the cheapest price points. At every visit, when an item's last price (full
+scan or search) is over 10 minutes old, or 2 hours for what's only there from your bags and bank, it's
+searched, one at a time, each as soon as the game can take it, at most 80 auction house messages a minute
+counting yours, and only on the Browse view, so it never changes what you see. It also reads your own auctions
 once a visit and after you post or cancel, only on the Browse view (when you open the Auctions tab,
 Blizzard's own list is read too), and notes sales and expiries from the game's notices wherever you are.
 
@@ -190,7 +193,8 @@ While the auction house is open, a small panel under its window shows what's goi
 (waiting for the game, reading it, how many items), the searches (e.g. `watched 5/8 · bags 7/32`, the
 item being checked, about how long is left), why they're paused (you're looking at an item or selling),
 and the upgrade finder's progress. Hover it for what's still to check, in order. It says "Prices up to
-date" for a moment, then fades out.
+date" for a moment, then fades out. The Full scan button beside it stays: greyed out while a scan is
+under way and until the game allows the next one, which its label counts down to (`Full scan in 9 min`).
 
 The full scan also keeps, for gear with random suffixes ("of the Bear"), the cheapest price of each
 suffix. Upgrades are searched in game, a little per frame: the slot and armor or weapon type of every
@@ -208,7 +212,10 @@ uiMapIDs. Unknown zones are reported in your chat.
 Items in anything an agent shows in game (plans, messages, routes, areas, reminders, map labels,
 item notes, `/ai` answers) appear with their icon and the game's own name in quality colour.
 Agents write `{item:2318}` or `{item:2318:Light Leather}`; in chat it's a real item link you can
-click or shift-click.
+click or shift-click. Quests work the same way: `{quest:1053}` or `{quest:1053:In the Name of the
+Light}` appears as the game's own name for the quest, and in chat as a quest link you can click.
+So do spells, talents and recipes: `{spell:133}` or `{spell:133:Fireball}` appears with the spell's
+icon and name, and in chat as a spell link.
 
 The agent is told which game version you're on, so it looks up the right data. That's e.g.
 "World of Warcraft: Forever 1.60.1 (build 70862, EU region, enUS client)", worked out at startup
@@ -236,6 +243,22 @@ the same file sets it instead. Every snapshot is kept in `~/.cache/wow-mcp/aucti
 that off. `cd server && uv run wow-mcp-auctions status` shows the house and how sure the match is, the
 latest snapshot and how much history there is; `houses`, `refresh` and `match` do what they say.
 
+Each new snapshot also goes into the game (about 100 KB: every item's cheapest price and how many are
+listed, and the last price of what isn't listed any more), for the auction prices on item tooltips below.
+
+## Auction prices on item tooltips
+
+Every item's tooltip (bags, bank, loot, vendors, chat links, the auction house itself) has a line like
+`Auction (55 listed)  1s 50c`: the cheapest buyout for one, and how many are listed. A stack in your
+bags adds what all of it comes to. The price is the newer of two: what your game saw at the auction
+house (its last full scan, or a search) and the online snapshot above, so with Blizzard's API set up
+it's at most about an hour old wherever you are, and without it it's as of your last visit. A price
+more than two hours old says how old it is. An item that isn't listed now shows the last price it had
+and when, in grey; one never seen for sale has no line. Gear with a random suffix ("of the Bear") shows
+its own suffix's price where a full scan kept it (`this suffix`), else the cheapest of any (`any
+suffix`): the online snapshot numbers suffixes differently from the game. `/mcp prices tooltip off`
+turns the lines off.
+
 ## In game
 
 | Command | Does |
@@ -244,7 +267,7 @@ latest snapshot and how much history there is; `houses`, `refresh` and `match` d
 | `/ai model [default, fable, opus, sonnet, haiku]` | Which Claude model answers your `/ai` questions (kept per character); the AI tab has a picker for it too |
 | `/ai thinking [default, low, medium, high, xhigh, max]` (or `/ai effort`) | How hard the AI thinks before answering (kept per character); the AI tab's picker has it too |
 | `/mcp visuals <name>`, `recent`, `refresh [<name>]`, `remove <name>` | The tables and lists your AI keeps, each under a tab at the window's top: one click switches, a dot marks one that changed while you looked at another; Refresh has your AI rebuild one; the x on a tab asks before removing it |
-| `/mcp visuals [show, hide, clear, <n>]` (or `/mcp table`) | The window of tables and lists from your AI. Click a header to sort (right-click: as it came); the wheel scrolls; drag the corner to resize |
+| `/mcp visuals [show, hide, minimize, clear, <n>]` (or `/mcp table`) | The window of tables and lists from your AI. Click a header to sort (right-click: as it came); the wheel scrolls; drag the corner to resize; the minus by the close button minimizes it to its title, where it stays until you click the plus or ask your AI for something new |
 | `/mcp aitab [on, both, off]` | Where the AI conversation shows: its own chat tab (default), the tab and the main window, or only the main window; brings a closed tab back |
 | `/ai new` | Start a fresh conversation with your AI |
 | `/mcp` | List the current markers |
@@ -254,7 +277,9 @@ latest snapshot and how much history there is; `houses`, `refresh` and `match` d
 | `/mcp plan [archive, archived, restore <n or name>]` | Put the plan showing away with its progress, list the archived ones, bring one back. The x on a tab asks: archive or remove; the box at the end of the tabs lists the archive (click one to bring it back, right-click to remove it) |
 | `/mcp plan size <width> [steps]`, `/mcp plan size reset` | The plan window's width and how many steps it shows at once; or drag its bottom right corner |
 | `/mcp goals [show, hide, mute <n>, unmute <n>, clear [<n>, all]]` | The goals list (docks under the plan window): right-click a goal to mute it; − collapses; `clear` removes the done ones |
-| `/mcp prices [panel on, off]` | Auction prices your AI has: the last full scan, the priority list, searches left; at the auction house, look the list up again. `panel off` hides the status panel under the auction house window (on by default) |
+| `/mcp prices [panel on, off]` | Auction prices your AI has: the last full scan, the priority list, searches left; at the auction house, look the list up again. `panel off` hides the status panel and the Full scan button under the auction house window (on by default) |
+| `/mcp prices scan` | At the auction house: take a full scan now, like the Full scan button (the game allows one every 15 minutes) |
+| `/mcp prices tooltip [on, off]` | The auction price on item tooltips (on by default); without on or off, says whether they're on and how old the online snapshot is |
 | `/mcp route [show, next, prev, <n>, stop]` | The route and its navigator (right-click the navigator for the next stop) |
 | `/mcp areas [show, clear]` | The highlighted areas (right-click or shift-click a circle on the map to remove it) |
 | `/mcp messages` | Repeat the last messages from your AI |

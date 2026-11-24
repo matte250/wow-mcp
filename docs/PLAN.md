@@ -35,6 +35,7 @@ only by the integrator, who merges the workstreams one by one.
 | W28 | Spells and talents, spell details | `Player.lua` (own do-block) | `tools/spells.py` | REPUTATION sections `spellbook`, `talents`; payload key `spellLookup`, ITEM_DETAILS section `spellDetails` |
 | W29 | Lists the player owns; curated and automatic named views; fixed layouts | – | `tools/lists.py`, `tools/visuals.py`, `bridge.py` | data `~/.local/share/wow-mcp/lists.json`; named visual keys `list`, layout from blocks |
 | W30 | Glow in the game's windows (items, spells, frames) | `Glow.lua` | `tools/glow.py` | payload key `glow` |
+| W31 | Auction prices on item tooltips; the online snapshot in the game | `Tooltips.lua`, `Auction.lua` (`SuffixKey`, `SuffixPrice`, `Ago`) | `online_auctions.py` (`sync_game`), `transport.py` (slots hard-linked to one written file) | payload key `onlinePrices` (`id`, `at`, `realm`, `faction`, `data` ";item,price,listed;", `gone` ";item,price,at;"); test `test_tooltip_prices.py` |
 | W19 | Auction house prices (full scans, priority list) | `Auction.lua` | `tools/auction.py` | payload key `auctionWatch` (items `{item, at}`, `cleared`, `lookup {id, at, items}`), KNOWLEDGE section `auction` |
 
 Each workstream also owns `server/tests/test_<feature>.py` and `server/tests/stub/apis/<feature>.lua`
@@ -92,6 +93,16 @@ startup, so after the one restart for this restructure, every feature only needs
   `ns.ShowMessage` render tokens in chat as item links through `ns.Chat(line)`, which holds a line up
   to 1 s while its items load, keeping chat order. `ns.OnItemsLoaded(fn)` runs once items shown
   before they loaded arrive, so features can redraw.
+- **Quests in AI text**: the same functions show `{quest:<id>}` / `{quest:<id>:<name>}` as the game's name for
+  the quest (`C_QuestLog.GetTitleForQuestID`) in quest-link yellow, and in chat as a quest link (`GetQuestLink`,
+  else `|Hquest:<id>|h`). A quest the client hasn't loaded is asked for once (`RequestLoadQuestByID`,
+  `QUEST_DATA_LOAD_RESULT`); chat lines wait for it and `ns.OnItemsLoaded` runs for it like for items;
+  `ns.QuestsLoading(text)` says whether a text is still waiting.
+- **Spells in AI text**: `{spell:<id>}` / `{spell:<id>:<name>}` shows as the spell's own icon
+  (`C_Spell.GetSpellInfo`'s `originalIconID`) plus game name in spell-link blue, and in chat as a spell link
+  (`C_Spell.GetSpellLink`, else `|Hspell:<id>|h`). The client has every spell's name and icon, so nothing waits.
+  Server: `item_text.TOKEN` matches any of the three tokens (`ITEM` only items); no other `{kind:...}` is
+  markup. A new kind is one more entry in Core.lua's `SHOW` and in `TOKEN`.
 - **Map helpers** (`Map.lua`, for routes, areas, reminders): `ns.Map.Locate(zone, x, y, mapID)` turns a zone
   name and 0-100 coordinates into a location, or nil if the zone is unknown. Then:
   - `ns.Map.Project(loc, mapID)` gives its x, y on another map.
@@ -110,6 +121,10 @@ startup, so after the one restart for this restructure, every feature only needs
 - **AH status panel** `WowMCPAuctionPanel` (our frame, parented to UIParent, only anchored under
   `AuctionHouseFrame`'s bottom right): Auction.lua's internal `Notify()` schedules a redraw at most every
   0.25 s from a timer, never per frame. `WowMCPDB.auctionPanel = { hidden }` (account-wide).
+- **Full scans are the player's to take**: `WowMCPAuctionScanButton` (ours too, in the window's bottom right
+  corner, the panel to its left; drawn and hidden with the panel) or `/mcp prices scan` set
+  `visit.scan = { state = "wanted" }`, and `Step()` sends `ReplicateItems` once the Browse view shows and the
+  channel is free. Nothing else asks for one. Tests click it with `client.ClickFullScan()`.
 - **Blocked actions**: Status.lua keeps the last ten ADDON_/MACRO_ACTION_BLOCKED/FORBIDDEN events (any
   addon) with the stack in `WowMCPDB.blocked`; `get_status` reports them as `blocked_actions`.
 - **Upgrades**: auction data also has `variants = { [id] = "scan;suffix,price,listed;..." }` for gear with

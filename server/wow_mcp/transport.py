@@ -1,8 +1,9 @@
 """Gets data into a running WoW client without a /reload.
 
 The addon side (addon/WowMCP/Core.lua) explains the mechanism. In short, there are two ways in:
-- Slots: per update, the payload goes into every load-on-demand slot addon and into WowMCP/Inbox.lua. The
-  game loads one slot per update (300 per UI session), and Inbox.lua at login and /reload.
+- Slots: per update, the payload goes into WowMCP/Inbox.lua and into every load-on-demand slot addon (hard
+  links to it: it's written once). The game loads one slot per update (300 per UI session), and Inbox.lua at
+  login and /reload.
 - The bell (bell.py): frames of 24 bits in a few long sound files, which the game reads again and again
   without limit. A DATA frame tells it to load a slot; a REQUEST frame asks it for data, which it streams
   back (stream.py); the bridge's notes about /ai questions are frames alone, no slot.
@@ -15,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -58,23 +60,18 @@ def silent_wav(samples: int = 16000, rate: int = 8000) -> bytes:
 SILENT_WAV = silent_wav()
 
 
+_LUA_SPECIAL = re.compile(r'[\\"\x00-\x1f\x7f]')
+_LUA_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
+
+
+def _lua_escape(found: re.Match) -> str:
+    # Three digits so a following digit can't be read as part of the escape.
+    return _LUA_ESCAPES.get(found[0]) or f"\\{ord(found[0]):03d}"
+
+
 def lua_string(value: str) -> str:
-    out = ['"']
-    for ch in value:
-        code = ord(ch)
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == '"':
-            out.append('\\"')
-        elif ch == "\n":
-            out.append("\\n")
-        elif code < 0x20 or code == 0x7F:
-            # Three digits so a following digit can't be read as part of the escape.
-            out.append(f"\\{code:03d}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
+    # One pass in C: a payload can carry a long string (the online auction prices).
+    return '"' + _LUA_SPECIAL.sub(_lua_escape, value) + '"'
 
 
 def to_lua(value: object, indent: int = 0) -> str:
@@ -137,6 +134,22 @@ def write_atomic(path: Path, data: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def link_atomic(source: Path, path: Path) -> bool:
+    """Make `path` another name for `source`'s file, renamed into place like write_atomic: its content there without
+    writing it again. False on a drive without hard links."""
+    tmp = path.with_name(f".wowmcp-{os.getpid()}-{threading.get_ident()}.tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(source, tmp)
+    except OSError:
+        return False
+    try:
+        _replace(str(tmp), path)
+    finally:
+        tmp.unlink(missing_ok=True)  # still there if the rename failed, or if both were the same file already
+    return True
 
 
 class Bell:
@@ -310,9 +323,14 @@ class Transport:
             state["seq"] = seq
             data = render_payload(state).encode("utf-8")
 
+            # Written once: every slot's Inbox.lua is a hard link to it (a copy on a drive without them).
+            inbox, linked = self.addon_dir / "Inbox.lua", True
+            write_atomic(inbox, data)
             for i in range(1, SLOT_COUNT + 1):
-                write_atomic(self.addons_dir / slot_name(i) / "Inbox.lua", data)
-            write_atomic(self.addon_dir / "Inbox.lua", data)
+                slot = self.addons_dir / slot_name(i) / "Inbox.lua"
+                linked = linked and link_atomic(inbox, slot)
+                if not linked:
+                    write_atomic(slot, data)
             self._save(state)
             # Last, so any slot the addon loads for it already has the new data.
             self.bell.send([bell.data(seq)], self.listening())

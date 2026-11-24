@@ -42,7 +42,7 @@ local run = {
 }
 ns.run = run
 
--- Item tokens in msg show as item links (see ns.Chat).
+-- Item, quest and spell tokens in msg show as links (see ns.Chat).
 function ns.Print(msg)
 	ns.Chat(PREFIX .. msg)
 end
@@ -55,20 +55,25 @@ end
 ---------------------------------------------------------------------------
 -- Items in text from the AI: {item:2318}, or {item:2318:Light Leather} with a name to show until
 -- the client has loaded the item, shows as the item's icon and the game's name for it in its
--- quality colour; in chat, as an item link. The text is escaped first (ns.Escape) and a token
--- can't hold a "|", so the escape sequences made here are the only ones it gets.
+-- quality colour; in chat, as an item link. Quests the same way: {quest:1053}, or {quest:1053:In the
+-- Name of the Light}, shows as the game's name for the quest in the yellow of its quest links; in chat,
+-- as a quest link. And spells: {spell:133}, or {spell:133:Fireball}, shows as the spell's icon and the
+-- game's name for it in the blue of its spell links; in chat, as a spell link. The text is escaped first
+-- (ns.Escape) and a token can't hold a "|", so the escape sequences made here are the only ones it gets.
 ---------------------------------------------------------------------------
 
-local TOKEN = "({item:(%d+)([^{}|\n]*)})"
-local MAX_ITEM_ID = 2147483647
-local CHAT_WAIT = 1 -- seconds a chat line waits for items the client is still loading
+local TOKEN = "({(%l+):(%d+)([^{}|\n]*)})"
+local MAX_ID = 2147483647
+local QUEST_COLOR, SPELL_COLOR = "|cffffff00", "|cff71d5ff" -- the game's own, for quest and spell links
+local CHAT_WAIT = 1 -- seconds a chat line waits for items and quests the client is still loading
 local loading = {}  -- item ID -> true: asked the client for it; what shows it redraws when it's there
 local missing = {}  -- item ID -> true: the client says there's no such item
+local quests = {}   -- quest ID -> "loading" (asked the client for it) or "asked" (it has answered)
 local itemListeners = {}
-local held = {}     -- chat lines waiting for their items, oldest first: { text, frame, late }
+local held = {}     -- chat lines waiting for their items and quests, oldest first: { text, frame, late }
 local redrawing = false
 
--- fn runs when items shown without their names have loaded, so their text can be shown again.
+-- fn runs when items or quests shown without their names have loaded, so their text can be shown again.
 function ns.OnItemsLoaded(fn)
 	table.insert(itemListeners, fn)
 end
@@ -111,17 +116,12 @@ local function QualityColor(quality)
 	end
 end
 
--- One token. Unknown items stay as written: the given name, else the token itself. asLink: an
--- item link, for chat.
-local function Item(token, id, rest, asLink)
-	local given = rest:match("^:%s*(.-)%s*$")
-	if rest ~= "" and not given then return token end -- e.g. {item:12abc}: not a token
-	given = given ~= "" and given or nil
-	id = tonumber(id)
-	if not id or id < 1 or id > MAX_ITEM_ID then return given or token end
+-- An item as it shows; nothing for one the game doesn't know. given: the name that came with it.
+-- asLink: an item link, for chat.
+local function Item(id, given, asLink)
 	local icon = Icon(id)
 	local name, link, quality = ItemInfo(id)
-	if not (icon or name) then return given or token end
+	if not (icon or name) then return nil end
 	local color = name and QualityColor(quality)
 	name = name and ns.Escape(name) or given or ("item " .. id)
 	-- Height 0: as tall as the line, like the chat's raid target icons.
@@ -131,17 +131,78 @@ local function Item(token, id, rest, asLink)
 	return shown .. (color and (color .. name .. "|r") or name)
 end
 
+local function LoadedTitle(id)
+	local ok, title = pcall(C_QuestLog.GetTitleForQuestID, id)
+	return ok and type(title) == "string" and title ~= "" and title or nil
+end
+
+-- The game's name for a quest. One the client hasn't loaded is asked for, once: QUEST_DATA_LOAD_RESULT
+-- says when it's there, or that there's no such quest. That may be at once, inside the call.
+local function QuestTitle(id)
+	local title = LoadedTitle(id)
+	if title or quests[id] then return title end
+	quests[id] = "loading"
+	if not pcall(C_QuestLog.RequestLoadQuestByID, id) then quests[id] = "asked" end
+	return LoadedTitle(id)
+end
+
+-- A quest as it shows; nothing for one the game doesn't know. asLink: a quest link, for chat: the game's
+-- own when it makes one, else one the game fills in when it's clicked.
+local function Quest(id, given, asLink)
+	local title = QuestTitle(id)
+	if not title and quests[id] ~= "loading" then return nil end
+	if asLink and title then
+		local ok, link = pcall(GetQuestLink, id)
+		if ok and type(link) == "string" and link ~= "" then return link end
+	end
+	local name = title and ns.Escape(title) or given or ("quest " .. id)
+	if asLink then name = string.format("|Hquest:%d|h[%s]|h", id, name) end
+	return QUEST_COLOR .. name .. "|r"
+end
+
+-- A spell as it shows: its own icon (not one that overrides it for this character) and the game's name
+-- for it; nothing for one the game doesn't know. The client has every spell's name and icon, so there's
+-- nothing to wait for. asLink: a spell link, for chat.
+local function Spell(id, given, asLink)
+	if not (C_Spell and C_Spell.GetSpellInfo) then return nil end
+	local ok, info = pcall(C_Spell.GetSpellInfo, id)
+	if not (ok and type(info) == "table" and type(info.name) == "string" and info.name ~= "") then return nil end
+	local icon = info.originalIconID or info.iconID
+	local shown = icon and ("|T" .. icon .. ":0|t ") or ""
+	if asLink then
+		local made, link = pcall(C_Spell.GetSpellLink, id)
+		if made and type(link) == "string" and link ~= "" then return shown .. link end
+	end
+	local name = ns.Escape(info.name)
+	if asLink then name = string.format("|Hspell:%d|h[%s]|h", id, name) end
+	return shown .. SPELL_COLOR .. name .. "|r"
+end
+
+local SHOW = { item = Item, quest = Quest, spell = Spell }
+
+-- One token. What the game doesn't know stays as written: the given name, else the token itself.
+local function Token(token, kind, id, rest, asLink)
+	local show = SHOW[kind]
+	if not show then return token end
+	local given = rest:match("^:%s*(.-)%s*$")
+	if rest ~= "" and not given then return token end -- e.g. {item:12abc}: not a token
+	given = given ~= "" and given or nil
+	id = tonumber(id)
+	if not id or id < 1 or id > MAX_ID then return given or token end
+	return show(id, given, asLink) or given or token
+end
+
 -- The tokens in escaped text. Walks the escape sequences, so an escaped "||" is never read as one,
 -- and a token inside one of the addon's own chat links shows without a link (links can't nest).
 local function Render(text, links)
-	if not text:find("{item:", 1, true) then return text end
+	if not text:find("{%l+:%d") then return text end
 	local parts, inLink, i = {}, nil, 1
 	while i <= #text do
 		local bar = text:find("|", i, true) or #text + 1
 		local run = text:sub(i, bar - 1)
 		if inLink ~= "data" then
 			local asLink = links and not inLink
-			run = run:gsub(TOKEN, function(token, id, rest) return Item(token, id, rest, asLink) end)
+			run = run:gsub(TOKEN, function(token, kind, id, rest) return Token(token, kind, id, rest, asLink) end)
 		end
 		parts[#parts + 1] = run
 		local code = text:sub(bar + 1, bar + 1)
@@ -156,8 +217,8 @@ local function Render(text, links)
 	return table.concat(parts)
 end
 
--- Text from the AI as it shows outside chat: escaped, with its items' icons and names. (In chat,
--- ns.Print and ns.ShowMessage show them as links themselves.)
+-- Text from the AI as it shows outside chat: escaped, with its items' and spells' icons and names and its
+-- quests' names. (In chat, ns.Print and ns.ShowMessage show them as links themselves.)
 function ns.ItemText(text)
 	return ns.RenderItems(ns.Escape(text))
 end
@@ -175,14 +236,31 @@ function ns.ItemIcon(itemID)
 	return icon and ("|T" .. icon .. ":0|t ") or ""
 end
 
--- Whether the items a chat line names have loaded, or never will. Asks for all of them at once.
+-- Whether the items and quests a text names have loaded, or never will. Asks for all of them at once.
 local function Ready(text)
 	local ready = true
-	for digits in text:gmatch("{item:(%d+)[^{}|\n]*}") do
+	for kind, digits in text:gmatch("{(%l+):(%d+)[^{}|\n]*}") do
 		local id = tonumber(digits)
-		if id and id >= 1 and id <= MAX_ITEM_ID and not missing[id] and not ItemInfo(id) then ready = false end
+		if not id or id < 1 or id > MAX_ID then
+			-- not a token
+		elseif kind == "item" then
+			if not missing[id] and not ItemInfo(id) then ready = false end
+		elseif kind == "quest" then
+			if not QuestTitle(id) and quests[id] == "loading" then ready = false end
+		end
 	end
 	return ready
+end
+
+-- Whether text from the AI names quests the client is still loading: what shows it has their names
+-- once ns.OnItemsLoaded's functions run.
+function ns.QuestsLoading(text)
+	if type(text) ~= "string" then return false end
+	for digits in text:gmatch("{quest:(%d+)[^{}|\n]*}") do
+		local id = tonumber(digits)
+		if id and id >= 1 and id <= MAX_ID and not QuestTitle(id) and quests[id] == "loading" then return true end
+	end
+	return false
 end
 
 local function FlushChat()
@@ -197,10 +275,10 @@ local function FlushChat()
 	end
 end
 
--- Adds a line to a chat window as it is, with item tokens as item links (ns.Print adds the WowMCP
--- prefix). frame: the chat window (default: the main one). A line naming items the client is still
--- loading waits for them, up to CHAT_WAIT, so it shows the game's names and links; the lines after it
--- wait their turn, in every window, so the order stays.
+-- Adds a line to a chat window as it is, with item, quest and spell tokens as links (ns.Print adds the WowMCP
+-- prefix). frame: the chat window (default: the main one). A line naming items or quests the client is
+-- still loading waits for them, up to CHAT_WAIT, so it shows the game's names and links; the lines after
+-- it wait their turn, in every window, so the order stays.
 function ns.Chat(text, frame)
 	local line = { text = tostring(text or ""), frame = frame }
 	table.insert(held, line)
@@ -213,18 +291,30 @@ function ns.Chat(text, frame)
 	end
 end
 
-local function ItemArrived(id, success)
-	if not loading[id] then return end
-	loading[id] = nil
-	if success == false then missing[id] = true end
+-- Something asked for is there: the chat lines waiting for it show, and what showed it without its
+-- name is told. Once for all that arrive together.
+local function Arrived()
 	if redrawing then return end
 	redrawing = true
-	-- Once for all the items that arrive together.
 	C_Timer.After(0, function()
 		redrawing = false
 		FlushChat()
 		for _, fn in ipairs(itemListeners) do pcall(fn) end
 	end)
+end
+
+local function ItemArrived(id, success)
+	if not loading[id] then return end
+	loading[id] = nil
+	if success == false then missing[id] = true end
+	Arrived()
+end
+
+-- Also fires for quests others asked the client for (the quest log, Quests.lua): only ours matter.
+local function QuestArrived(id)
+	if quests[id] ~= "loading" then return end
+	quests[id] = "asked"
+	Arrived()
 end
 
 ---------------------------------------------------------------------------
@@ -618,10 +708,13 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:RegisterEvent("ITEM_DATA_LOAD_RESULT")
 pcall(events.RegisterEvent, events, "GET_ITEM_INFO_RECEIVED") -- also when GetItemInfo started the load
+pcall(events.RegisterEvent, events, "QUEST_DATA_LOAD_RESULT")
 pcall(events.RegisterEvent, events, "LOADING_SCREEN_DISABLED")
 events:SetScript("OnEvent", function(_, event, arg1, arg2)
 	if event == "ITEM_DATA_LOAD_RESULT" or event == "GET_ITEM_INFO_RECEIVED" then
 		ItemArrived(arg1, arg2)
+	elseif event == "QUEST_DATA_LOAD_RESULT" then
+		QuestArrived(arg1)
 	elseif event == "ADDON_LOADED" and arg1 == ADDON then
 		WowMCPDB = WowMCPDB or {}
 	elseif event == "PLAYER_LOGIN" then

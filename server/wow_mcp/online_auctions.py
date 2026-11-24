@@ -14,6 +14,10 @@ A house's snapshot changes about once an hour (its Last-Modified). Every one fet
 buyout per item, how many are listed in how many auctions, the cheapest price points, and for random-suffix gear the
 same per suffix (the API's bonus IDs: the in-game suffix IDs are another numbering, so the two are never paired).
 Single items and commodities are separate snapshots, as the API has them.
+
+The game gets the player's house too, for its item tooltips (Tooltips.lua): every item's cheapest price and how many
+are listed as of the newest snapshot, and the last price of what isn't listed now, in the payload (key "onlinePrices")
+whenever there's a newer snapshot than the one it has.
 """
 
 import argparse
@@ -38,7 +42,7 @@ from typing import Any
 from wow_mcp import battlenet, game, locking
 from wow_mcp.battlenet import BattleNetError
 from wow_mcp.install import ADDONS_DIR_ENV
-from wow_mcp.transport import ADDON
+from wow_mcp.transport import ADDON, Transport
 
 log = logging.getLogger("wow_mcp.online_auctions")
 
@@ -57,6 +61,7 @@ USUAL_DAYS = 7  # the usual price is the median over this many days
 HISTORY_DAYS = 14  # how far back history goes (per day before the last 24 hours)
 EVIDENCE_DAYS = 7  # in-game prices this recent are compared with the houses
 KEEP_SEEN_DAYS = 30
+GAME_KEY = "onlinePrices"  # the payload key the game gets the house's prices under (Tooltips.lua)
 MIN_EVIDENCE = 20  # in-game prices needed before a house counts as the player's
 MIN_SCORE = 0.5
 MIN_CONFIDENCE = 0.99
@@ -362,6 +367,14 @@ class Store:
             "SELECT s.at, p.* FROM prices p JOIN snapshots s ON s.id = p.snapshot WHERE p.item = ? AND p.suffix = '' "
             "AND s.region = ? AND s.house = ? ORDER BY s.at DESC LIMIT 1", (item, region, house)).fetchone()
         return (row["at"], _listing(row)) if row else None
+
+    def last_prices(self, region: str, house: int, since: int) -> dict[int, tuple[int, int]]:
+        """Every item a snapshot since then had with a buyout: its cheapest price in the last one that did, and when."""
+        rows = self.db.execute(  # the bare columns are those of the row with max(s.at)
+            "SELECT p.item, p.price, max(s.at) AS at FROM prices p JOIN snapshots s ON s.id = p.snapshot "
+            "WHERE s.region = ? AND s.house = ? AND s.at >= ? AND p.suffix = '' AND p.price IS NOT NULL "
+            "GROUP BY p.item", (region, house, since)).fetchall()
+        return {r["item"]: (r["price"], r["at"]) for r in rows}
 
     def series(self, region: str, house: int, item: int, since: int) -> list[tuple[int, Listing | None]]:
         """The item in every snapshot of its kind since then, oldest first; None where none were listed."""
@@ -979,6 +992,7 @@ def lookup(items: Iterable[int], realm: str | None = None, faction: str | None =
                 result.notes.append(choice.note)
             return result
         result.house, result.how = choice.house, choice.how
+        sync_game(store, region, choice.house, realm, faction, addons_dir)
         return _read(store, region, choice.house, list(dict.fromkeys(items)), with_history, online.now, result)
 
 
@@ -1016,6 +1030,54 @@ def _read(store: Store, region: str, house: House, items: list[int], with_histor
             price.usual, price.history = history(store.series(region, house.id, item, now - HISTORY_DAYS * DAY), now)
         result.items[item] = price
     return result
+
+
+# For the game (Tooltips.lua) -----------------------------------------------------------------
+
+
+def game_prices(store: Store, region: str, house: House, latest: list[Snapshot]) -> dict:
+    """The house as of its newest snapshots, as the game gets it: `data`, every item listed as "item,price,listed;"
+    (no price: only bids), and `gone`, what earlier snapshots had that these don't, as "item,price,unix time;" (its
+    last price and when). Both start with ";", so the game finds ";item," without taking them apart."""
+    at = min(s.at for s in latest)
+    listed: dict[int, Listing] = {}
+    for snapshot in latest:
+        listed.update(store.listings(snapshot.id))
+    last = store.last_prices(region, house.id, at - HISTORY_DAYS * DAY)
+    return {
+        "at": at,
+        "data": ";" + "".join(f"{item},{'' if x.price is None else x.price},{x.quantity};"
+                              for item, x in sorted(listed.items())),
+        "gone": ";" + "".join(f"{item},{price},{when};" for item, (price, when) in sorted(last.items())
+                              if item not in listed),
+    }
+
+
+def sync_game(store: Store, region: str, house: House, realm: str | None, faction: str | None,
+              addons_dir: Path | None) -> bool:
+    """Hand the game the house's prices, unless it has them as of these snapshots; whether it did. Quiet: the
+    tooltips' prices never stop anything else."""
+    try:
+        if not addons_dir or not (addons_dir / ADDON / f"{ADDON}.toc").is_file():
+            return False
+        latest = [s for kind in KINDS if (s := store.latest(region, house.id, kind))]
+        if not latest:
+            return False
+        # Which house, as of when, and whose it is: the game takes it for that realm and faction only.
+        whose = {"id": ":".join(str(part) for part in (region, house.id, *(s.at for s in latest))),
+                 "realm": realm, "faction": faction}
+        transport = Transport(addons_dir)
+        had = transport.load_state().get(GAME_KEY) or {}
+        if all(had.get(key) == value for key, value in whose.items()):
+            return False
+        prices = {**whose, **game_prices(store, region, house, latest)}
+        transport.publish(lambda state, seq: state.update({GAME_KEY: prices}))
+        log.info("auction house %d: its prices as of %s sent to the game (%d items listed, %d not listed now)",
+                 house.id, utc(prices["at"]), prices["data"].count(";") - 1, prices["gone"].count(";") - 1)
+        return True
+    except Exception:  # noqa: BLE001 (never in the way of the prices themselves)
+        log.exception("online auction prices: sending them to the game failed")
+        return False
 
 
 def warm_up(addons_dir: Path | None = None) -> None:
@@ -1057,6 +1119,8 @@ def refresh_once(addons_dir: Path | None = None, now: float | None = None) -> fl
                 log.info("online auction prices: waiting for get_auction_prices to say the player's realm")
                 return REFRESH_INTERVAL
             online.refresh(houses, realm)
+            if choice.house:
+                sync_game(store, region, choice.house, realm, faction, addons_dir)
             due = [s.at + MAX_AGE + SETTLE for h in houses for k in KINDS if (s := store.latest(region, h, k))]
         finally:
             online.close()

@@ -552,6 +552,66 @@ def test_the_bridge_refreshes_in_the_background(addons, api, monkeypatch, caplog
     no_secrets(caplog.text)
 
 
+def test_the_game_gets_the_house_for_its_tooltips(addons, api, caplog):
+    """Each new snapshot of the player's house goes into the payload once (key onlinePrices, for Tooltips.lua): every
+    item's cheapest price and how many are listed, and the last price of what isn't listed any more."""
+    caplog.set_level(logging.INFO)
+    transport = Transport(addons)
+    with Store() as store:
+        store.set_facts(realm=REALM, faction="Alliance")
+    # While the player's house isn't known, the game gets none.
+    online_auctions.refresh_once(addons, now=T0 + 600)
+    assert online_auctions.GAME_KEY not in transport.load_state()
+    with Store() as store:
+        store.record(REALM, evidence(110, T0 - 600))
+    online_auctions.refresh_once(addons, now=T0 + 700)
+    state, found = transport.load_state(), market(110)
+    listed = "".join(f"{item},{found[item][0]},{found[item][1]};" for item in sorted(found))
+    assert state[online_auctions.GAME_KEY] == {
+        "id": f"eu:110:{T0}:{T0}", "realm": REALM, "faction": "Alliance", "at": T0,
+        "data": f";{listed}{SUFFIXED},700,2;{BIDS},,1;", "gone": ";",
+    }, "the suffixed item as a whole, and one with bids only"
+    assert f"its prices as of {online_auctions.utc(T0)} sent to the game (32 items listed, 0 not listed now)" in caplog.text
+    inbox = (addons / "WowMCP" / "Inbox.lua").read_text()
+    assert "onlinePrices = {" in inbox and f'data = ";{listed}{SUFFIXED},700,2;{BIDS},,1;",' in inbox
+    # Not again until there's a newer snapshot, whoever asks.
+    seq = state["seq"]
+    online_auctions.refresh_once(addons, now=T0 + 3800)
+    online_auctions.lookup([3000], REALM, "Alliance", addons_dir=addons, now=T0 + 3900)
+    assert transport.load_state()["seq"] == seq
+
+    # A newer one, without the first single item and with another price for the first commodity.
+    gone, cheaper = ITEMS[0], COMMODITIES[0]
+    items, commodities = api.data[110]
+    api.data[110] = ([a for a in items if a["item"]["id"] != gone],
+                     [commodity(1, cheaper, 3, 5)] + [c for c in commodities if c["item"]["id"] != cheaper])
+    api.at[110] = T0 + 3600
+    online_auctions.refresh_once(addons, now=T0 + 4200)
+    sent = transport.load_state()[online_auctions.GAME_KEY]
+    assert sent["id"] == f"eu:110:{T0 + 3600}:{T0 + 3600}" and sent["at"] == T0 + 3600
+    assert sent["data"].startswith(f";{cheaper},3,5;") and f";{gone}," not in sent["data"]
+    assert sent["gone"] == f";{gone},{found[gone][0]},{T0};", "its last price, and when it had it"
+    assert transport.load_state()["seq"] == seq + 1
+
+    # Asking for prices fetches a newer snapshot too (no bridge running), and hands it on as well.
+    api.at[110] = T0 + 7200
+    online_auctions.lookup([3000], REALM, "Alliance", addons_dir=addons, now=T0 + 7900)
+    assert transport.load_state()[online_auctions.GAME_KEY]["id"] == f"eu:110:{T0 + 7200}:{T0 + 7200}"
+    # Another character's realm: the same house's prices again, under its name.
+    with Store() as store:
+        house = online_auctions.House(110, HOUSES[110])
+        assert not online_auctions.sync_game(store, "eu", house, REALM, "Alliance", addons)
+        assert online_auctions.sync_game(store, "eu", house, "Another Realm", "Alliance", addons)
+        assert transport.load_state()[online_auctions.GAME_KEY]["realm"] == "Another Realm"
+        # Without the addon there's nowhere to send them, and a failure stays out of the way.
+        assert not online_auctions.sync_game(store, "eu", house, REALM, "Alliance", None)
+        assert not online_auctions.sync_game(store, "eu", house, REALM, "Alliance", addons / "nowhere")
+        (addons / "WowMCP" / "server-state.json").write_text("not json")
+        assert not online_auctions.sync_game(store, "eu", house, REALM, "Alliance", addons)
+    assert "sending them to the game failed" in caplog.text
+    no_secrets(caplog.text, inbox)
+
+
 def test_wow_mcp_auctions(api, capsys, wow_root, caplog):
     caplog.set_level(logging.DEBUG)
     now = int(time.time())

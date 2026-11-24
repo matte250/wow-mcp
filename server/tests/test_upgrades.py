@@ -297,6 +297,8 @@ def test_random_suffixes(game):
         client.ah.missingInfo[80050] = true
         WowMCPDB.auction = nil
         client.OpenAuctionHouse()
+        client.Tick()
+        client.ClickFullScan()
         for _ = 1, 40 do
             if WowMCPDB.auction.Firemaw.current == 1 then break end
             client.Tick()
@@ -397,6 +399,8 @@ def test_a_big_scan_is_searched_in_small_chunks(game):
         end
         WowMCPDB.auctionScan = nil
         client.OpenAuctionHouse()
+        client.Tick()
+        client.ClickFullScan()
         local q = { slots = { "back" }, perSlot = 5, sources = { "auction" } }
         local after = Find(q)
         assert(WowMCPDB.auction.Firemaw.current == 3, "the scan didn't finish")

@@ -2,7 +2,8 @@
 
 The stub auction house (stub/apis/auction.lua) answers each search half a second later, one message at a time,
 keeps what Blizzard's window shows, and sends a full scan (ReplicateItems) two seconds after it's asked for, at most
-once per 15 minutes. Listed: Medium Hide (4232) 30 at 45c, 12 at 52c (2 of them the player's), 40 at 60c; Salt (4289)
+once per 15 minutes. The addon only asks for one when the player clicks its Full scan button under the window
+(WowMCPAuctionScanButton; client.ClickFullScan). Listed: Medium Hide (4232) 30 at 45c, 12 at 52c (2 of them the player's), 40 at 60c; Salt (4289)
 200 at 38c; Light Leather (2318) 80 at 30c; Gray Dye (4340) 3 at 2s 10c; no Fine Thread (2321); Light Hide (783) 5 at
 20c; and Toughened Leather Gloves (4253) as single auctions: 1g 20s, 95s (bid 40s), a bid-only one and the player's
 own at 80s. The player has 10 Light Leather in the bank, none in their bags. What they could sell from their bags
@@ -55,11 +56,13 @@ PLAN = {"plan": {"title": "Dark Leather Belts", "steps": [
     {"text": "Goal: 6 Medium Hide", "conditions": [{"goal": "medium-hide"}]},
 ]}}
 WATCH = {"watch": [4253, 4340]}
-# Everything on the priority list, in the order it's searched when nothing has a price yet.
+# Everything on the priority list, in the order it's searched when nothing has a price yet; AI: what the AI tracks.
 ALL = "4232,4289,2321,2318,4253,4340,9789,2589,4865,159"
+AI = "4232,4289,2321,2318,4253,4340"
 
 PRELUDE = (
-    f"local GOALS, PLAN, WATCH, ALL = [[{lua_json(GOALS)}]], [[{lua_json(PLAN)}]], [[{lua_json(WATCH)}]], '{ALL}'\n"
+    f"local GOALS, PLAN, WATCH, ALL, AI = [[{lua_json(GOALS)}]], [[{lua_json(PLAN)}]], [[{lua_json(WATCH)}]], '{ALL}', "
+    f"'{AI}'\n"
     + r"""
     -- Text as read: no colours, icons or link codes (Core.lua renders {item:...} as icon plus link).
     local function plain(text)
@@ -89,6 +92,18 @@ PRELUDE = (
         client.Wait(4)
         return ns
     end
+    -- The Full scan button under the window: its label, and whether it can be clicked.
+    local function button() return WowMCPAuctionScanButton end
+    local function scanButton()
+        local b = button()
+        return b and b:IsShown() and b:GetText() or nil, b ~= nil and b:IsShown() and b:IsEnabled()
+    end
+    -- The player opens the auction house and clicks Full scan, before the addon's first search can go out.
+    local function openAndScan()
+        client.OpenAuctionHouse()
+        client.Tick()
+        client.ClickFullScan()
+    end
     -- Waits until the addon has read a full scan (and stored it), up to a few minutes.
     local function untilScanned(n)
         for _ = 1, 600 do
@@ -114,11 +129,11 @@ def test_full_scan_covers_everything_and_leaves_the_players_view_alone(game):
         local ns = setUp()
         client.ah.favorites = { 783 }
         client.ah.missingInfo = { [4253] = true } -- the client hasn't loaded the gloves yet
-        client.OpenAuctionHouse()
+        openAndScan()
         client.Wait(20)
 
-        -- One full scan, asked for on the Browse view once the window's favourites search was answered; it covered
-        -- every item, so nothing was searched.
+        -- The full scan the player asked for, sent on the Browse view once the window's favourites search was
+        -- answered; it covered every item, so nothing was searched.
         local scans = client.AddonScans()
         assert(#scans == 1 and scans[1].mode == "Buy" and scans[1].at >= 1, #scans)
         assert(searched() == "", searched())
@@ -160,7 +175,7 @@ def test_searches_leave_the_players_view_alone(game):
         setUp()
         client.ah.favorites = { 783 }
         client.ah.replicate.at = time() - 300 -- another addon took the account's full scan five minutes ago
-        client.OpenAuctionHouse()
+        openAndScan()
         client.Wait(60)
 
         -- The full scan was asked for, on the Browse view, but the game didn't send it. So one search per item: the
@@ -193,6 +208,105 @@ def test_searches_leave_the_players_view_alone(game):
             .. "Salt 200 listed from 38c, 3 for 1s 14c."), chat())
         assert(has("For your plan: Light Leather 80 listed from 30c, 10 for 3s."), chat())
         assert(has("Noted the auction prices of 10 items for your AI."))
+        noErrors()
+    """)
+
+
+def test_searches_follow_the_answers_not_the_ticker(game):
+    """Each search goes out as soon as the one before is answered (or the channel is free), not at the addon's next
+    half-second tick: with the ticker stopped once the first search is out, the rest still follow."""
+    game(r"""
+        setUp()
+        scannedRecently()
+        client.OpenAuctionHouse()
+        for _ = 1, 20 do
+            if #client.AddonSearches() > 0 then break end
+            client.Tick()
+        end
+        assert(#client.AddonSearches() == 1, #client.AddonSearches())
+        local tickers = client.tickers
+        client.tickers = {}
+        client.Wait(30)
+        client.tickers = tickers
+        assert(searched() == ALL, searched())
+        for _, s in ipairs(client.ah.searches) do
+            if s.by == "addon" then assert(s.mode == "Buy" and not s.queued, s.item) end
+        end
+        noErrors()
+    """)
+
+
+def test_the_bags_items_are_looked_up_less_often(game):
+    """What the AI tracks is searched again once its price is 10 minutes old; what's on the list only from the bags
+    and bank, once it's 2 hours old. /mcp prices still looks up everything."""
+    game(r"""
+        setUp()
+        scannedRecently()
+        local function sorted(list)
+            local t = {}
+            for id in list:gmatch("%d+") do t[#t + 1] = tonumber(id) end
+            table.sort(t)
+            return table.concat(t, ",")
+        end
+        local function priced(list, ago)
+            for id in list:gmatch("%d+") do
+                realm().items[tonumber(id)] = { price = 100, listed = 1, n = 1, at = time() - ago, src = "search" }
+            end
+        end
+        -- Everything was searched half an hour ago: only the AI's items again.
+        priced(ALL, 30 * 60)
+        client.OpenAuctionHouse()
+        client.Wait(30)
+        assert(searched() == AI, searched())
+        client.CloseAuctionHouse()
+
+        -- Three hours on (with no full scan allowed again): the bags' too, the stalest first.
+        client.epoch = client.epoch + 3 * 60 * 60
+        scannedRecently()
+        client.OpenAuctionHouse()
+        client.Wait(40)
+        local now = searched():sub(#AI + 2)
+        local bags, rest = now:match("^(%d+,%d+,%d+,%d+),(.*)$")
+        assert(sorted(bags) == sorted(ALL:sub(#AI + 2)) and rest == AI, now)
+
+        -- Asked for: all of it, fresh or not.
+        local before = #client.AddonSearches()
+        SlashCmdList.WOWMCP("prices")
+        client.Wait(40)
+        assert(#client.AddonSearches() - before == 10 and sorted(searched():sub(-#ALL)) == sorted(ALL), searched())
+        noErrors()
+    """)
+
+
+def test_auctions_that_are_alike_share_a_row_of_a_search(game):
+    """As seen in game: five bags at 4g 81s each came as one search result with quantity 5 and that buyout, and were
+    read as five at 96s 20c. A result's buyout is what one item costs; its quantity is how many auctions it stands
+    for. The full scan, which has every auction by itself, says the same."""
+    bags = r"""
+        client.ah.listings[4253] = { results = {
+            { buyout = 48100, quantity = 5 }, { buyout = 47776, quantity = 2 }, { buyout = 25576, quantity = 1 },
+            { bid = 3000, quantity = 2 }, { buyout = 25000, quantity = 1, own = true } } }
+    """
+    game(bags + r"""
+        setUp()
+        client.OpenAuctionHouse() -- no full scan asked for: the priority items are searched
+        client.Wait(60)
+        local found = prices()[4253]
+        assert(found.src == "search" and found.price == 25576 and found.listed == 10 and found.n == 10, found.price)
+        assert(found.bidOnly == 2 and #found.tiers == 3)
+        assert(found.tiers[1].price == 25576 and found.tiers[1].count == 1)
+        assert(found.tiers[2].price == 47776 and found.tiers[2].count == 2)
+        assert(found.tiers[3].price == 48100 and found.tiers[3].count == 5)
+        noErrors()
+    """)
+    game(bags + r"""
+        setUp()
+        openAndScan()
+        untilScanned(1)
+        assert(realm().scan[4253] == "25576,10,10,1", realm().scan[4253])
+        local found = prices()[4253]
+        assert(found.src == "scan" and found.price == 25576 and found.listed == 10 and found.n == 10)
+        assert(found.tiers[2].price == 47776 and found.tiers[2].count == 2 and found.tiers[3].count == 5)
         noErrors()
     """)
 
@@ -233,11 +347,13 @@ def test_lookups_wait_while_the_player_looks_at_an_item_or_sells(game):
         -- The player's own searches are noted too.
         assert(prices()[783].price == 20 and prices()[783].listed == 5)
 
-        -- A full scan that comes due while the player is selling waits for the Browse view too.
+        -- A full scan asked for while the player is selling waits for the Browse view too.
         client.epoch = client.epoch + 16 * 60
         client.SellAuctionItem(4232)
+        client.Wait(2)
+        client.ClickFullScan()
         client.Wait(10)
-        assert(#client.AddonScans() == 0)
+        assert(#client.AddonScans() == 0 and scanButton() == "Scanning…")
         client.BackToBrowse()
         client.Wait(4)
         assert(#client.AddonScans() == 1 and client.AddonScans()[1].mode == "Buy")
@@ -300,10 +416,118 @@ def test_searches_stay_under_the_games_limit(game):
     """)
 
 
+def test_full_scans_only_when_the_player_asks(game):
+    """Opening the auction house takes no full scan, however long ago the last one was: the priority items are
+    searched, and the Full scan button under the window waits for a click. /mcp prices scan does the same."""
+    game(r"""
+        setUp()
+        -- Away from the auction house there's nothing to scan.
+        SlashCmdList.WOWMCP("prices scan")
+        assert(has("A full scan needs the auction house open: click Full scan under its window, or use /mcp prices "
+            .. "scan there."), chat())
+        SlashCmdList.WOWMCP("prices")
+        assert(has("Auction prices: no full scan yet, next one when you click Full scan at the auction house."), chat())
+
+        client.OpenAuctionHouse()
+        client.Wait(60)
+        assert(#client.AddonScans() == 0 and searched() == ALL and realm().current == nil, searched())
+        assert(has("Noted the auction prices of 10 items for your AI."), chat())
+        -- The button: ours, in the corner under the window, the status panel to its left.
+        local b = button()
+        local point, to, relative, x, y = b:GetPoint()
+        assert(b.parent == UIParent and point == "TOPRIGHT" and to == AuctionHouseFrame and relative == "BOTTOMRIGHT")
+        assert(x < 0 and y < 0 and b.strata == "MEDIUM" and b.motionWhileDisabled == true)
+        local _, _, _, panelX, panelY = WowMCPAuctionPanel:GetPoint()
+        assert(panelX <= x - b.width and panelY == y, panelX)
+        local label, enabled = scanButton()
+        assert(label == "Full scan" and enabled, label)
+
+        -- A click: one full scan, read; greyed out meanwhile, and until the game allows the next.
+        client.ClickFullScan()
+        client.Tick()
+        label, enabled = scanButton()
+        assert(label == "Scanning…" and not enabled and #client.AddonScans() == 1, label)
+        untilScanned(1)
+        client.Wait(4)
+        label, enabled = scanButton()
+        assert(label == "Full scan in 15 min" and not enabled, label)
+        assert(realm().scan[4232] == "45,80,3,1" and prices()[4232].src == "scan")
+        assert(has("Noted the auction prices of 10 items for your AI (a full scan of the auction house, and 10 "
+            .. "lookups)."), chat())
+        -- Asked for again too soon, in words: said why not.
+        SlashCmdList.WOWMCP("prices scan")
+        assert(has("The game allows a full scan every 15 minutes: the next one is possible in 15 min."), chat())
+        client.CloseAuctionHouse()
+        assert(scanButton() == nil)
+
+        -- Twenty minutes later: allowed again, and not taken until asked for, here in words while the player sells.
+        client.epoch = client.epoch + 20 * 60
+        client.OpenAuctionHouse()
+        client.Wait(30)
+        label, enabled = scanButton()
+        assert(label == "Full scan" and enabled and #client.AddonScans() == 1, label)
+        client.SellAuctionItem(4232)
+        client.Wait(4)
+        SlashCmdList.WOWMCP("prices scan")
+        assert(has("Taking a full scan of the auction house (waiting for the Browse view, so the lookups don't change "
+            .. "what you're looking at)."), chat())
+        SlashCmdList.WOWMCP("prices scan")
+        assert(has("A full scan is under way already."), chat())
+        client.Wait(6)
+        assert(#client.AddonScans() == 1)
+        client.BackToBrowse()
+        untilScanned(2)
+        assert(#client.AddonScans() == 2 and client.AddonScans()[2].mode == "Buy" and #client.ah.disturbed == 0)
+        noErrors()
+    """)
+
+
+def test_the_full_scan_button_tooltip(game):
+    """Hovering the button: what a full scan is, when the last one was, and whether one can be taken now; also while
+    the button is greyed out."""
+    game(r"""
+        setUp()
+        local tip
+        GameTooltip.SetOwner = function(_, owner, anchor) tip = { owner = owner, anchor = anchor } end
+        GameTooltip.SetText = function(_, text) tip[#tip + 1] = plain(text) end
+        GameTooltip.AddLine = function(_, text) tip[#tip + 1] = plain(text) end
+        local WHAT = "Reads every auction at once, so your AI has the price of every item. Only when you click here: "
+            .. "the game allows one every 15 minutes."
+        local function hover()
+            local b = button()
+            b.OnEnter(b)
+            return table.concat(tip, "\n")
+        end
+        client.OpenAuctionHouse()
+        client.Tick()
+        assert(hover() == "Full scan\n" .. WHAT .. "\nNo full scan yet.\nClick to take one now.", hover())
+        assert(tip.owner == button() and tip.anchor == "ANCHOR_TOP")
+
+        -- Asked for while the player looks at an item: it waits, and says so, kept up to date under the mouse.
+        client.ViewAuctionItem(783)
+        client.Wait(4)
+        client.ClickFullScan()
+        client.Wait(2)
+        assert(tip[4] == "It starts once you're back on the Browse view." and #tip == 4, table.concat(tip, "\n"))
+        client.BackToBrowse()
+        client.Wait(4)
+        assert(tip[4] == "A new one is under way.", table.concat(tip, "\n"))
+        untilScanned(1)
+        client.Wait(4)
+        assert(tip[3] == "Last full scan just now (6 items)." and tip[4] == "The next one is possible in 15 min.",
+            table.concat(tip, "\n"))
+        button().OnLeave(button())
+        tip = nil
+        client.Wait(2)
+        assert(tip == nil, "redrawn after the mouse left")
+        noErrors()
+    """)
+
+
 def test_full_scans_come_at_most_every_15_minutes(game):
     game(r"""
         local ns = setUp()
-        client.OpenAuctionHouse()
+        openAndScan()
         client.Wait(20)
         client.CloseAuctionHouse()
         assert(#client.AddonScans() == 1 and searched() == "")
@@ -314,29 +538,31 @@ def test_full_scans_come_at_most_every_15_minutes(game):
         client.OpenAuctionHouse()
         client.Wait(30)
         assert(#client.AddonScans() == 1 and searched() == "", searched())
+        local label, enabled = scanButton()
+        assert(label == "Full scan in 10 min" and not enabled, label)
         SlashCmdList.WOWMCP("prices")
         assert(has("Auction prices: last full scan 5 min ago (6 items), next one possible in 10 min. Priority list: "
             .. "10 items (6 your AI tracks, 4 from your bags and bank); 10 searches left this visit."), chat())
         client.CloseAuctionHouse()
 
-        -- Twelve minutes after the scan: still none allowed, but the priority items not searched since are looked
-        -- up again (the scan is over ten minutes old).
+        -- Twelve minutes after the scan: still none allowed, but what the AI tracks is looked up again (the scan is
+        -- over ten minutes old); the bags' items not for two hours.
         client.ah.listings[4340] = { commodity = true, results = { { price = 199, quantity = 2 } } }
         client.epoch = client.epoch + 420
         client.OpenAuctionHouse()
         client.Wait(40)
-        assert(#client.AddonScans() == 1 and searched() == ALL, searched())
+        assert(#client.AddonScans() == 1 and searched() == AI, searched())
         assert(prices()[4340].price == 199 and prices()[4340].src == "search")
         client.CloseAuctionHouse()
 
-        -- Sixteen minutes after the first: a new full scan, and nothing to search. Gray Dye and Light Hide have
-        -- gone since: they keep their last price, as not listed at the latest scan.
+        -- Sixteen minutes after the first: a new full scan can be asked for, and there's nothing to search. Gray
+        -- Dye and Light Hide have gone since: they keep their last price, as not listed at the latest scan.
         client.ah.listings[4340], client.ah.listings[783] = nil, nil
         client.epoch = client.epoch + 240
-        client.OpenAuctionHouse()
+        openAndScan()
         untilScanned(2)
         client.Wait(10)
-        assert(#client.AddonScans() == 2 and searched() == ALL, searched())
+        assert(#client.AddonScans() == 2 and searched() == AI, searched())
         local r = realm()
         assert(r.scan[783] == "20,5,1,1" and r.scan[4340] == "210,3,1,1" and r.scan[4232] == "45,80,3,2", r.scan[4340])
         local dye, light = ns.Auction.Price(4340), ns.Auction.Price(783)
@@ -356,7 +582,7 @@ def test_another_addons_full_scan(game):
         -- Another auction addon took the account's full scan a minute ago: the game doesn't answer the addon's, so
         -- after ten seconds it searches instead.
         client.ah.replicate.at = time() - 60
-        client.OpenAuctionHouse()
+        openAndScan()
         client.Wait(12)
         assert(#client.AddonScans() == 1 and searched() == "")
         client.Wait(40)
@@ -377,14 +603,15 @@ def test_another_addons_full_scan(game):
         client.epoch = client.epoch + 10 * 60
         client.OpenAuctionHouse()
         client.Wait(10)
-        assert(#client.AddonScans() == 1)
+        local label, enabled = scanButton()
+        assert(#client.AddonScans() == 1 and label == "Full scan in 5 min" and not enabled, label)
         client.CloseAuctionHouse()
 
         -- Closed before the addon's next full scan arrived: the empty list isn't taken for an empty auction house.
         client.ah.replicate.latency = 2
         client.epoch = client.epoch + 6 * 60
-        client.OpenAuctionHouse()
-        client.Wait(3)
+        openAndScan()
+        client.Wait(2)
         assert(#client.AddonScans() == 2)
         client.CloseAuctionHouse()
         client.Wait(10)
@@ -461,7 +688,7 @@ def test_a_big_full_scan_is_read_in_small_chunks(game, tmp_path):
         local watch = {}
         for i = 0, 99 do watch[#watch + 1] = { item = 100000 + i * 50, at = time() - 3600 } end
         WowMCP_Receive({ seq = 1000, auctionWatch = { items = watch } })
-        client.OpenAuctionHouse()
+        openAndScan()
         untilScanned(1)
         client.Wait(4)
         local r = realm()
@@ -485,7 +712,7 @@ def test_a_big_full_scan_is_read_in_small_chunks(game, tmp_path):
         client.FillAuctionHouse(200000, 500, 4)
         client.epoch = client.epoch + 86400
         frames, slowest = 0, 0
-        client.OpenAuctionHouse()
+        openAndScan()
         untilScanned(2)
         assert(frames >= 20 and slowest < 5, string.format("%d frames, the slowest %.2f ms", frames, slowest))
         local count = 0
@@ -500,7 +727,7 @@ def test_a_big_full_scan_is_read_in_small_chunks(game, tmp_path):
         -- Closed while a scan was being read: it's lost (the list went with the window), nothing half-read is kept,
         -- and the next one has to wait the 15 minutes.
         client.epoch = client.epoch + 16 * 60
-        client.OpenAuctionHouse()
+        openAndScan()
         local reads = client.ah.replicate.reads
         for _ = 1, 20 do
             if client.ah.replicate.reads > reads then break end
@@ -515,7 +742,8 @@ def test_a_big_full_scan_is_read_in_small_chunks(game, tmp_path):
         client.epoch = client.epoch + 5 * 60
         client.OpenAuctionHouse()
         client.Wait(10)
-        assert(#client.AddonScans() == 3)
+        local label, enabled = scanButton()
+        assert(#client.AddonScans() == 3 and label == "Full scan in 10 min" and not enabled, label)
 
         local f = assert(io.open("OUT", "w"))
         f:write(string.format('{"first": %d, "second": %d, "items": %d, %s}', first, second, count, timing))
@@ -620,7 +848,8 @@ PANEL = r"""
 
 def test_the_status_panel_follows_the_full_scan(game):
     """A big full scan: asked for, waited for, read (in small chunks still, the panel redrawn at most once a tick), done;
-    then it fades out. A visit too soon for another full scan says when one can be."""
+    then it fades out, and the Full scan button stays. At a visit too soon for another full scan the button says when
+    one can be."""
     game(SAVED + PANEL + r"""
         client.FillAuctionHouse(100000, 5000, 4)
         local ns = setUp()
@@ -639,6 +868,8 @@ def test_the_status_panel_follows_the_full_scan(game):
         local blizzard = {}
         for key in pairs(AuctionHouseFrame) do blizzard[key] = true end
         local opened = client.now
+        client.Tick()
+        client.ClickFullScan()
         untilScanned(1)
         client.Tick()
         local ticks = (client.now - opened) / 0.5
@@ -648,17 +879,20 @@ def test_the_status_panel_follows_the_full_scan(game):
         local point, to, relative, x, y = f:GetPoint()
         assert(f.parent == UIParent and point == "TOPRIGHT" and to == AuctionHouseFrame and relative == "BOTTOMRIGHT")
         assert(x < 0 and y < 0 and f.width >= 220 and f.width <= 460 and f.strata == "MEDIUM", f.width)
-        -- Asked for, waited for, read: further each time it's drawn; done.
+        -- The searches were about to start; then the full scan: asked for, waited for, read (further each time it's
+        -- drawn), done.
         local all = table.concat(lines, " / ")
-        assert(lines[1] == "Full scan: asking the game…" and lines[2] == "Full scan: waiting for the game…", all)
+        assert(lines[1]:find("^Checking prices: watched 0/6 · bags 0/4") and lines[2] == "Full scan: asking the game…"
+            and lines[3] == "Full scan: waiting for the game…", all)
         local read = {}
         for _, l in ipairs(lines) do
             local percent = l:match("^Reading the full scan… (%d+)%%$")
             if percent then read[#read + 1] = tonumber(percent) end
         end
-        assert(#read >= 5 and lines[3]:find("^Reading the full scan…"), all)
+        assert(#read >= 5 and lines[4]:find("^Reading the full scan…"), all)
         for i = 2, #read do assert(read[i] > read[i - 1], all) end
-        assert(line() == "Full scan: 5,006 items · prices up to date" and #lines == #read + 3, all)
+        assert(line() == "Full scan: 5,006 items · prices up to date" and #lines == #read + 4, all)
+        assert(searched() == "", searched())
         assert(f:GetAlpha() == 1 and f.Bar:GetValue() == 1 and f.Bar.barColor[2] == 0.8)
         -- At most one redraw a tick (two a second here, a few in the game), never one per frame; and the frames stay
         -- short, the redraws' too.
@@ -675,17 +909,21 @@ def test_the_status_panel_follows_the_full_scan(game):
         assert(not showing())
         client.Wait(10)
         assert(not showing())
+        -- The button stays for as long as the window does.
+        assert(scanButton() == "Full scan in 15 min")
         -- Nothing was written on Blizzard's window.
         for key in pairs(AuctionHouseFrame) do assert(blizzard[key], key) end
         client.CloseAuctionHouse()
+        assert(scanButton() == nil)
 
         -- Back six minutes after the account's last full scan: the prices are recent, and the next one can't be yet.
         WowMCPDB.auctionScan.asked = time() - 360
         client.OpenAuctionHouse()
         client.Tick()
-        assert(showing() and line() == "Prices up to date · next full scan possible in 9 min", line())
+        local label, enabled = scanButton()
+        assert(showing() and line() == "Prices up to date" and label == "Full scan in 9 min" and not enabled, line())
         client.CloseAuctionHouse()
-        assert(not showing())
+        assert(not showing() and scanButton() == nil)
         noProblems()
         noErrors()
     """)
@@ -730,6 +968,7 @@ def test_the_status_panel_while_searching(game):
             line())
         local point, to = f:GetPoint()
         assert(point == "TOP" and to == UIParent)
+        assert(scanButton() == nil, "no Full scan button without Blizzard's window: nothing could be sent")
         AuctionHouseFrame:Show()
 
         -- Many changes at once (the player's own searches, say) still make one redraw.
@@ -742,7 +981,7 @@ def test_the_status_panel_while_searching(game):
         -- All done: how things stand, back under the window; the chat has the summary, not a line per item.
         local done = untilLine("^Prices up to date")
         local wait = math.ceil((WowMCPDB.auctionScan.asked + 900 - time()) / 60)
-        assert(done == "Prices up to date · next full scan possible in " .. wait .. " min", done)
+        assert(done == "Prices up to date" and scanButton() == "Full scan in " .. wait .. " min", done)
         point, to = f:GetPoint()
         assert(point == "TOPRIGHT" and to == AuctionHouseFrame and f.Bar:GetValue() == 1)
         assert(searched() == ALL and has("Noted the auction prices of 10 items for your AI."), searched())
@@ -767,7 +1006,7 @@ def test_the_status_panel_tooltip(game):
         -- Priced before, a while ago: they go after everything never priced, the stalest first.
         prices()[4253] = { price = 9500, listed = 3, at = time() - 3600, src = "search", name = "Toughened Leather Gloves" }
         prices()[2318] = { price = 30, listed = 80, at = time() - 1200, src = "search", name = "Light Leather" }
-        prices()[9789] = { price = 5000, listed = 1, at = time() - 1200, src = "search", name = "Raider's Legguards" }
+        prices()[9789] = { price = 5000, listed = 1, at = time() - 3 * 3600, src = "search", name = "Raider's Legguards" }
         scannedRecently()
         client.OpenAuctionHouse()
         untilLine("watched 3/6")
@@ -805,15 +1044,15 @@ def test_the_status_panel_tooltip(game):
         assert(tip == nil, "redrawn after the mouse left")
         -- Searched in that order.
         untilLine("^Prices up to date")
-        assert(searched() == "4232,4289,2321,4340,2589,4865,159,4253,2318,9789", searched())
+        assert(searched() == "4232,4289,2321,4340,2589,4865,159,9789,4253,2318", searched())
         noProblems()
         noErrors()
     """)
 
 
 def test_the_status_panel_can_be_turned_off(game):
-    """/mcp prices panel off: hidden at once and at later visits, also after a /reload; the lookups go on. on brings it
-    back."""
+    """/mcp prices panel off: hidden at once and at later visits, the Full scan button too, also after a /reload; the
+    lookups go on, and /mcp prices scan still takes a full scan. on brings them back."""
     game(PANEL + r"""
         -- /reload: Lua state, frames and loaded slots reset (Blizzard's window too); saved variables don't.
         local function Reload()
@@ -821,33 +1060,41 @@ def test_the_status_panel_can_be_turned_off(game):
                                  client.fontStrings }) do
                 wipe(t)
             end
-            AuctionHouseFrame, WowMCPAuctionPanel = nil, nil
+            AuctionHouseFrame, WowMCPAuctionPanel, WowMCPAuctionScanButton = nil, nil, nil
             return client.LoadAddon()
         end
         setUp()
         scannedRecently()
         client.OpenAuctionHouse()
         client.Wait(2)
-        assert(showing())
+        assert(showing() and scanButton() ~= nil)
         SlashCmdList.WOWMCP("prices panel off")
-        assert(not showing() and WowMCPDB.auctionPanel.hidden == true)
-        assert(has("The auction house status panel is off. /mcp prices panel on brings it back."), chat())
+        assert(not showing() and scanButton() == nil and WowMCPDB.auctionPanel.hidden == true)
+        assert(has("The auction house status panel and its Full scan button are off (/mcp prices scan takes a full "
+            .. "scan without it). /mcp prices panel on brings them back."), chat())
         client.Wait(20)
-        assert(not showing() and searched() == ALL, searched())
+        assert(not showing() and scanButton() == nil and searched() == ALL, searched())
         client.CloseAuctionHouse()
 
         Reload()
         client.Wait()
+        client.epoch = client.epoch + 16 * 60
         client.OpenAuctionHouse()
         client.Wait(4)
-        assert(WowMCPAuctionPanel == nil)
+        assert(WowMCPAuctionPanel == nil and WowMCPAuctionScanButton == nil)
         SlashCmdList.WOWMCP("prices panel")
-        assert(has("The auction house status panel is off."), chat())
+        assert(has("The auction house status panel and its Full scan button are off"), chat())
+        -- Without the button, in words.
+        SlashCmdList.WOWMCP("prices scan")
+        assert(has("Taking a full scan of the auction house."), chat())
+        untilScanned(1)
+        assert(#client.AddonScans() == 1 and WowMCPAuctionPanel == nil and WowMCPAuctionScanButton == nil)
 
         SlashCmdList.WOWMCP("prices panel on")
         assert(WowMCPDB.auctionPanel.hidden == nil and has("The auction house status panel is on"), chat())
         client.Tick()
-        assert(showing() and line():find("^Prices up to date"), line())
+        assert(showing() and line():find("^Full scan: 6 items · prices up to date"), line())
+        assert(scanButton() == "Full scan in 15 min")
         -- /mcp prices itself is as before: everything looked up again.
         SlashCmdList.WOWMCP("prices")
         assert(has("Looking up the auction prices of 10 items."), chat())
@@ -902,7 +1149,7 @@ def test_the_reply_stays_small(game, tmp_path):
             client.itemsLoaded[itemID] = true
         end
         WowMCP_Receive({ seq = 1, auctionWatch = { items = watch } })
-        client.OpenAuctionHouse()
+        openAndScan()
         untilScanned(1)
         client.Wait(4)
         local reply
@@ -1202,13 +1449,14 @@ def test_agents_are_told_to_check_before_flipping(addons):
 def test_auction_tools_live(live_game, tmp_path):
     visit = tmp_path / "visit"
     setup = f"""
-        -- The player goes to the auction house once the test says so.
+        -- The player goes to the auction house once the test says so, and clicks Full scan there.
         C_Timer.NewTicker(0.5, function()
             local f = io.open([[{visit}]])
             if f and not client.visited then
                 f:close()
                 client.visited = true
                 client.OpenAuctionHouse()
+                C_Timer.After(0.75, client.ClickFullScan)
             end
         end)
     """

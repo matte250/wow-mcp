@@ -17,12 +17,18 @@ TooltipDataProcessor = {
 }
 
 -- Show a tooltip for data like { type, id, hyperlink, lines = { { leftText } } }; returns its
--- lines ({ text, r, g, b, wrap }).
-function client.ShowTooltip(data)
+-- lines ({ text, r, g, b, wrap }, and for one with a text on the right, { text, right, r, g, b, rr, rg, rb }).
+-- info: what the tooltip is built from, as the game keeps it while it runs the post-calls, e.g.
+-- { getterName = "GetBagItem", getterArgs = { bag, slot } } for an item in the bags.
+function client.ShowTooltip(data, info)
 	local tooltip = { lines = {} }
 	function tooltip:AddLine(text, r, g, b, wrap)
 		table.insert(self.lines, { text = text, r = r, g = g, b = b, wrap = wrap })
 	end
+	function tooltip:AddDoubleLine(text, right, r, g, b, rr, rg, rb)
+		table.insert(self.lines, { text = text, right = right, r = r, g = g, b = b, rr = rr, rg = rg, rb = rb })
+	end
+	function tooltip:GetProcessingTooltipInfo() return info end
 	function tooltip:NumLines() return #self.lines end
 	for _, line in ipairs(data.lines or {}) do tooltip:AddLine(line.leftText) end
 	for _, key in ipairs({ TooltipDataProcessor.AllTypes, data.type }) do
