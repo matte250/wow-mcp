@@ -56,6 +56,8 @@ def test_read_at_each_visit_without_disturbing_the_view(run_client):
         client.Wait()
         assert(Ask().seen == nil and #Ask().auctions == 0)
         client.OpenAuctionHouse()
+        client.Tick()
+        client.ClickFullScan() -- the player wants a full scan too
         client.Wait(10)
 
         -- Asked once, on the Browse view, with the window's own sorts for that list, while the full scan was coming.
@@ -293,6 +295,8 @@ def test_prices_come_along(run_client):
         ns = client.LoadAddon()
         client.Wait()
         client.OpenAuctionHouse()
+        client.Tick()
+        client.ClickFullScan()
         for _ = 1, 40 do
             if WowMCPDB.auction and WowMCPDB.auction.Firemaw and WowMCPDB.auction.Firemaw.current then break end
             client.Tick()
@@ -528,6 +532,7 @@ def test_agents_are_told_to_look_first(addons):
 def test_my_auctions_live(live_game):
     setup = """
         C_Timer.After(1, function() client.OpenAuctionHouse() end)
+        C_Timer.After(2, function() client.ClickFullScan() end) -- the player takes a full scan there
         -- The hides sell while the player is there, after the list was read.
         C_Timer.After(5, function() client.SellOwnAuction(7001) end)
     """

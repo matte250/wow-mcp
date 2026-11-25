@@ -1,8 +1,9 @@
-"""Auction house prices (Auction.lua). While the player has the auction house open, the game takes a full scan of
-it whenever the game allows one (every 15 minutes): the cheapest buyout, how many are listed and in how many auctions,
-for every item, kept per realm with the scan's time; an item that's gone keeps its last price. Items on its priority
-list (what the AI tracks, then what the player could sell from their bags and bank) also get their cheapest price
-points, and item searches when the last full scan is over 10 minutes old.
+"""Auction house prices (Auction.lua). While the player has the auction house open, they can have the game take a
+full scan of it (the Full scan button under its window, or /mcp prices scan; never by itself, and the game allows
+one every 15 minutes): the cheapest buyout, how many are listed and in how many auctions, for every item, kept per
+realm with the scan's time; an item that's gone keeps its last price. Items on its priority list (what the AI tracks,
+then what the player could sell from their bags and bank) also get their cheapest price points, and are searched by
+themselves at every visit once their price is over 10 minutes old.
 
 Replies stream at about 1 KB/s, so the game only sends what's asked for: the item IDs go to the game first, as the
 "lookup" of payload key "auctionWatch" (one live-update slot; none if it's the same list as last time), then section
@@ -45,7 +46,9 @@ guidance(
     "days), so you can say whether something is cheaper than usual. Online prices of items the game hasn't named "
     "come with the item ID only: name them with get_item_details. Any item listed at a full scan has a baseline "
     "price; asking about an item, or watch_auction_prices, puts it on the priority list the game checks at every "
-    "auction house visit (goal and plan items are on it anyway).",
+    "auction house visit (goal and plan items are on it anyway). The game never takes a full scan by itself: the "
+    "player does, with the Full scan button under the auction house window (possible every 15 minutes). When the "
+    "in-game prices you need are old or missing for many items, ask them to click it.",
     order=14,
 )
 
@@ -200,7 +203,9 @@ class AuctionPrices(BaseModel):
     prices: list[AuctionPrice] = Field(description="In the order asked for; without item IDs, the priority list's.")
     not_seen: list[int] = Field(description="Items asked for that no full scan or search has seen yet.")
     last_full_scan: FullScan | None = Field(description="Null: the game hasn't taken one yet.")
-    next_full_scan: str = Field(description="When the game may take the next one (at the auction house).")
+    next_full_scan: str = Field(description="When the next one can be taken. The game never takes one by itself: "
+                                "the player does, with the Full scan button under the auction house window (or "
+                                "/mcp prices scan there), at most every 15 minutes.")
     priority_list: int = Field(description="Items the game checks at every auction house visit (at most 100).")
     ai_tracked: int = Field(description="How many of those are the AI's (goals, plan, watched, asked about).")
     at_auction_house: bool = Field(description="The player has the auction house open right now.")
@@ -573,9 +578,9 @@ def watch_auction_prices(
     replace: Annotated[bool, Field(description="Drop the items watched before (an empty list clears them).")] = False,
 ) -> str:
     """Put items on the priority list the game checks at every auction house visit (at most 100, the oldest go
-    first; watching an item again keeps it on). Its items get their cheapest price points and are searched when the
-    last full scan is over 10 minutes old. get_auction_prices reads them. Goal and plan items are on it anyway, and
-    so is anything you ask get_auction_prices about."""
+    first; watching an item again keeps it on). Its items get their cheapest price points and are searched at each
+    visit once their price is over 10 minutes old. get_auction_prices reads them. Goal and plan items are on it
+    anyway, and so is anything you ask get_auction_prices about."""
     if not item_ids and not replace:
         raise ToolError("Give the item IDs to watch (or replace=True with none to stop watching all).")
     if any(i <= 0 for i in item_ids):

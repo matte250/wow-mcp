@@ -1,13 +1,16 @@
 -- WowMCP auction prices: keeps a picture of what things cost on the player's realm that's always there for
 -- the AI (section "auction" of request kind KNOWLEDGE, get_auction_prices tool), and for goals and plans.
 -- Prices come from the auction house while the player has it open, two ways:
---   * A full scan (C_AuctionHouse.ReplicateItems) whenever the game allows one (every 15 minutes): every
---     auction at once. Per item ID it keeps the cheapest buyout per item, how many are listed and in how
---     many auctions, with the scan's time, for every item any scan has seen (one that's gone keeps its last
---     price, marked as not listed at the latest scan). Priority items also keep their cheapest few price
---     points. The scan is read a little per frame, so the game never stutters.
---   * Item searches (C_AuctionHouse.SendSearchQuery) for the priority items the full scan didn't cover
---     recently: the game didn't allow one this visit, or it's more than 10 minutes old. Stalest first.
+--   * A full scan (C_AuctionHouse.ReplicateItems) when the player asks for one: the Full scan button beside
+--     the status panel, or /mcp prices scan. Never by itself: the game allows one every 15 minutes, and the
+--     player chooses when. Every auction at once. Per item ID it keeps the cheapest buyout per item, how many
+--     are listed and in how many auctions, with the scan's time, for every item any scan has seen (one
+--     that's gone keeps its last price, marked as not listed at the latest scan). Priority items also keep
+--     their cheapest few price points. The scan is read a little per frame, so the game never stutters.
+--   * Item searches (C_AuctionHouse.SendSearchQuery), by themselves at every visit, for the priority items
+--     whose price (a full scan's or a search's) is more than 10 minutes old. Stalest first. What fills the
+--     list from the bags and bank is only searched once its price is 2 hours old, so a visit mostly
+--     searches what the AI tracks.
 -- The priority list (at most 100) is what the AI tracks: goal and plan items, items watched with
 -- watch_auction_prices and items it asked prices for (payload key "auctionWatch"). Adding one again
 -- refreshes it; the oldest go first. Room left is filled with what the player could sell from their bags
@@ -15,14 +18,18 @@
 -- Weapons and armor can have random suffixes ("of the Bear"), each with its own stats but the same item ID, so
 -- the full scan also keeps their cheapest price per suffix, from each auction's link.
 --
+-- Shopping lists (Shopping.lua) buy here on the player's click; they have an item's auctions looked up right before
+-- (Auction.Search) and the other lookups wait while a purchase is on offer (Auction.Hold).
+--
 -- The upgrade finder (find_upgrades) searches all of it, plus quest rewards and vendors, for gear that beats what
--- the player wears.
+-- the player wears. Item tooltips show an item's price (Tooltips.lua), from here or from the online snapshot the
+-- server sends, whichever is newer.
 --
 -- The player's own auctions (get_my_auctions) are kept too: what they have listed, as the auction house last listed
 -- it, and what sold or expired since, from the game's notices and the mail.
 --
 -- While the window is open, a status panel under it (at the end) shows what's going on: the full scan, the searches
--- and how many are left, and why they wait.
+-- and how many are left, and why they wait. The Full scan button is beside it.
 --
 -- The lookups must not disturb the player's own browsing. Searches are item searches, and in Blizzard's
 -- auction house window (Blizzard_AuctionHouseUI, Shared and Mainline code on Forever) the Browse view only
@@ -33,7 +40,8 @@
 -- the sorts the window itself uses for that kind of search, so its own later refresh of the item looks the
 -- same. If the player opens an item or starts selling, the lookups wait until they're back on the Browse
 -- view. No part of the window uses ReplicateItems or listens to its event (REPLICATE_ITEM_LIST_UPDATE);
--- it's only asked for on the Browse view too, in case it holds up the throttled channel for a moment.
+-- a full scan the player asked for only goes out on the Browse view too, in case it holds up the throttled
+-- channel for a moment.
 
 local _, ns = ...
 
@@ -45,6 +53,7 @@ local START_DELAY = 1     -- the window's own opening searches (bids, favorites)
 local TIMEOUT = 5         -- seconds without an answer: that search is given up
 local MAX_PER_MINUTE = 80 -- auction house messages, the player's too: the game allows 100
 local FRESH = 10 * 60     -- prices this recent (scan or search) aren't looked up again
+local FRESH_BAGS = 2 * 60 * 60 -- the same for what's on the priority list only from the bags and bank
 local MAX_PRIORITY = 100
 local MAX_DETAILED = 300  -- items with their price points kept per realm; the oldest go first
 local MAX_TIERS = 6       -- the cheapest price points kept per item
@@ -62,7 +71,8 @@ local ITEM_SORTS = { -- the window's defaults for item searches
 }
 local GREY = "|cffaaaaaa"
 
-local visit   -- while the auction house is open: { priority, searched, count, scan = { state, at }, ... }
+local visit   -- while the auction house is open: { priority, searched, count, scan = { state, at }, ... }; scan's
+              -- state: wanted (the player asked for one), asked (of the game), reading, done, lost, refused
 local current -- our search in flight: { item, at }
 local sent = {}     -- GetTime() of our messages in the last minute
 local messages = {} -- GetTime() of every auction house message in the last minute, the player's too
@@ -71,6 +81,7 @@ local scanAdded = 0 -- items new to the scan table, for the upgrade finder walki
 local lookup  -- what get_auction_prices asks for: { id, items }
 local problem
 local Notify, PanelCommand -- the status panel (at the end): Notify() whenever what it shows may have changed
+local WantScan -- the player asks for a full scan (after the lookups)
 local Mine = {} -- the player's own auctions (after the lookups): Due, Ask
 
 -- WowMCPDB.auction[realm] = {
@@ -358,15 +369,16 @@ local function Tiers(points)
 	return tiers
 end
 
--- Other items are single auctions, maybe with only a bid: priced per item by buyout.
+-- Other items are sold one to an auction, maybe with only a bid. A result is a row of the window's list: its
+-- buyout is what one of them costs, and auctions that are alike share a row (quantity: how many of them).
 local function ReadItems(itemKey)
 	local entry, points = { listed = 0, n = 0 }, {}
 	for i = 1, C_AuctionHouse.GetNumItemSearchResults(itemKey) do
 		local r = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
 		if r and not r.containsOwnerItem and (r.quantity or 0) > 0 then
-			entry.listed, entry.n = entry.listed + r.quantity, entry.n + 1
+			entry.listed, entry.n = entry.listed + r.quantity, entry.n + r.quantity
 			if r.buyoutAmount then
-				table.insert(points, { price = math.floor(r.buyoutAmount / r.quantity + 0.5), count = r.quantity })
+				table.insert(points, { price = r.buyoutAmount, count = r.quantity })
 			else
 				entry.bidOnly = (entry.bidOnly or 0) + r.quantity
 			end
@@ -402,22 +414,29 @@ local function Gear(r, itemID)
 	return gear
 end
 
+-- The random suffix in an item link as the scans key it; false if it has none, nil if that's no item link.
+local function SuffixKey(link)
+	if type(link) ~= "string" then return nil end
+	local suffix, unique = link:match("item:%d+:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:(%-?%d*):?(%-?%d*)")
+	if not suffix then return nil end
+	local id = tonumber(suffix)
+	if not id or id == 0 then return false end
+	-- A negative suffix scales with the item, which the link's unique ID carries.
+	return id > 0 and tostring(id) or (id .. ":" .. unique)
+end
+Auction.SuffixKey = SuffixKey
+
 -- An auction of gear: the random suffix in its link, if any, with the cheapest buyout per item and how many are
 -- listed per suffix. The link only comes once the item's data has loaded, like the name.
 local function Variant(r, index, itemID, count, each)
 	local ok, link = pcall(C_AuctionHouse.GetReplicateItemLink, index)
-	local suffix, unique
-	if ok and type(link) == "string" then
-		suffix, unique = link:match("item:%d+:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:(%-?%d*):?(%-?%d*)")
-	end
-	if not suffix then
+	local key
+	if ok then key = SuffixKey(link) end
+	if key == nil then
 		r.nolink[itemID] = true
 		return
 	end
-	local id = tonumber(suffix)
-	if not id or id == 0 then return end
-	-- A negative suffix scales with the item, which the link's unique ID carries.
-	local key = id > 0 and tostring(id) or (id .. ":" .. unique)
+	if not key then return end
 	local variants = r.variants[itemID] or {}
 	r.variants[itemID] = variants
 	local v = variants[key] or { listed = 0 }
@@ -519,7 +538,11 @@ local function ReadSome()
 			DetailOne(r)
 		else
 			r.realm.current = math.max(r.realm.current or 0, r.k)
-			if visit and visit.scan then visit.scanned = #r.ids end
+			if visit and visit.scan then
+				-- A new one is said in the chat, also when the searches before it were already (Finished).
+				if visit.scannedAs ~= r.k then visit.scannedAs, visit.finished = r.k, nil end
+				visit.scanned = #r.ids
+			end
 			local again = r.again
 			StopReading("done")
 			if again then StartRead() end
@@ -589,21 +612,28 @@ local function ScanAllowed()
 	return C_AuctionHouse.ReplicateItems ~= nil and not reader and time() - Asked() >= SCAN_INTERVAL
 end
 
+-- The player asked for a full scan and it hasn't gone out yet: Step sends it once the window shows its Browse
+-- view and the game can take a message.
+local function ScanWanted()
+	return visit ~= nil and visit.scan ~= nil and visit.scan.state == "wanted"
+end
+
 -- When an item's price was last looked at: a search of it, or a full scan (which covers every item).
 local function Checked(realm, itemID)
 	local detail, latest = realm.items[itemID], CurrentScan(realm)
 	return math.max(detail and detail.at or 0, latest and latest.at or 0)
 end
 
-local function Due(realm, itemID)
-	return not visit.searched[itemID] and (visit.force or Checked(realm, itemID) < time() - FRESH)
+-- ai: the AI tracks it (goal, plan, watched, asked); else it's only from the bags and bank.
+local function Due(realm, itemID, ai)
+	return not visit.searched[itemID] and (visit.force or Checked(realm, itemID) < time() - (ai and FRESH or FRESH_BAGS))
 end
 
 -- The priority item to search next: the stalest, the AI's before the bags' and bank's.
 local function NextSearch()
 	local realm, best, bestAt = Realm(), nil, nil
 	for _, p in ipairs(visit.priority) do
-		if Due(realm, p.item) then
+		if Due(realm, p.item, p.ai) then
 			local at = Checked(realm, p.item)
 			if not best or at < bestAt then best, bestAt = p, at end
 		end
@@ -614,7 +644,7 @@ end
 local function Left()
 	local realm, left = Realm(), 0
 	for _, p in ipairs(visit.priority) do
-		if Due(realm, p.item) then left = left + 1 end
+		if Due(realm, p.item, p.ai) then left = left + 1 end
 	end
 	return left
 end
@@ -648,8 +678,8 @@ local function Send(itemID)
 	if not sorts or (#sorts == 0 and not commodity) then sorts = commodity and {} or ITEM_SORTS end
 	current = { item = itemID, at = GetTime() }
 	table.insert(sent, GetTime())
+	if not visit.searched[itemID] then visit.count = visit.count + 1 end -- a shopping list may look one up again
 	visit.searched[itemID] = true
-	visit.count = visit.count + 1
 	visit.last = itemID -- the panel names it until the next one goes
 	C_AuctionHouse.SendSearchQuery(key, sorts, false)
 	Notify()
@@ -672,7 +702,7 @@ local function Tell()
 	for _, w in ipairs(ns.Goals.Items()) do needed[#needed + 1] = w.item end
 	for _, w in ipairs(ns.Plans.Items()) do needed[#needed + 1] = w.item end
 	for _, itemID in ipairs(needed) do
-		if (current and current.item == itemID) or (listed[itemID] and Due(realm, itemID)) then return end
+		if (current and current.item == itemID) or (listed[itemID] and Due(realm, itemID, true)) then return end
 		mine[itemID] = Known(realm, itemID)
 	end
 	visit.told = true
@@ -715,13 +745,67 @@ local function Step()
 	Prune(sent, now)
 	Prune(messages, now)
 	if math.max(#sent, #messages) >= MAX_PER_MINUTE then return end
-	if ScanAllowed() then return Replicate() end
+	if ScanWanted() then
+		if ScanAllowed() then return Replicate() end
+		visit.scan = nil -- not to be had after all
+	end
 	if Mine.Due() then return Mine.Ask() end -- one message: while the full scan comes, or before the searches
 	if Scanning() then return end
+	local urgent = visit.urgent and table.remove(visit.urgent, 1)
+	if urgent then return Send(urgent) end -- a shopping list's: it's about to offer that item
+	if Auction.held and Auction.held() then return end
 	local wanted = NextSearch()
 	if wanted then return Send(wanted.item) end
 	Finished()
 end
+
+-- The next lookup goes out as soon as the game can take it: from the half-second ticker, and at once when an answer
+-- comes or the throttled channel says it's free again, rather than waiting for the next tick.
+local function StepNow()
+	local ok, err = pcall(Step)
+	if not ok then Report(err) end
+end
+
+-- The Full scan button and /mcp prices scan: full scans are only taken when the player asks for one. False, and
+-- why (a sentence for the chat), if one can't be taken now.
+function WantScan()
+	if not visit then
+		return false, "A full scan needs the auction house open: click Full scan under its window, or use "
+			.. "/mcp prices scan there."
+	end
+	if Scanning() or ScanWanted() then return false, "A full scan is under way already." end
+	if C_AuctionHouse.ReplicateItems == nil then return false, "This version of the game has no full scans." end
+	local wait = Asked() + SCAN_INTERVAL - time()
+	if wait > 0 then
+		return false, string.format("The game allows a full scan every %d minutes: the next one is possible in %d min.",
+			SCAN_INTERVAL / 60, math.ceil(wait / 60))
+	end
+	visit.scan = { state = "wanted" }
+	Notify()
+	StepNow()
+	return true
+end
+
+-- For Shopping.lua. Search: this item's auctions next, however recent its price (false away from the auction
+-- house); the answer comes with the search events, like any other's. Hold: the other lookups wait while fn() says
+-- so (a purchase is on offer, and its click needs the game's one message at a time). Safe: whether a message of
+-- ours may go out now.
+function Auction.Search(itemID)
+	if not visit then return false end
+	visit.urgent = visit.urgent or {}
+	for _, queued in ipairs(visit.urgent) do
+		if queued == itemID then return true end
+	end
+	table.insert(visit.urgent, itemID)
+	StepNow()
+	return true
+end
+
+function Auction.Hold(fn)
+	Auction.held = fn
+end
+
+Auction.Safe = Safe
 
 local function Result(itemID, read, arg)
 	local ok, entry = pcall(read, arg)
@@ -734,6 +818,7 @@ local function Result(itemID, read, arg)
 	Store(itemID, entry, time(), Here())
 	if current and current.item == itemID then current = nil end
 	Notify()
+	StepNow()
 end
 
 ---------------------------------------------------------------------------
@@ -747,6 +832,7 @@ local function Ago(at)
 	if minutes < 48 * 60 then return string.format("%d hours ago", math.floor(minutes / 60)) end
 	return string.format("%d days ago", math.floor(minutes / 1440))
 end
+Auction.Ago = Ago
 
 -- 5218 as "5,218", as the client writes large numbers.
 local function Thousands(n)
@@ -759,16 +845,21 @@ local function Thousands(n)
 	repeat text, k = text:gsub("^(%d+)(%d%d%d)", "%1,%2") until k == 0
 	return text
 end
+Auction.Thousands = Thousands
+
+local function LastScan()
+	local latest = CurrentScan(Realm())
+	return latest and string.format("last full scan %s (%s items)", Ago(latest.at), Thousands(latest.items))
+		or "no full scan yet"
+end
 
 -- The full scans: when the last one was, and when the next one can be.
 local function ScanState()
-	local latest = CurrentScan(Realm())
-	local scan = latest and string.format("last full scan %s (%s items)", Ago(latest.at), Thousands(latest.items))
-		or "no full scan yet"
+	local scan = LastScan()
 	local wait = Asked() + SCAN_INTERVAL - time()
 	if reader then return scan .. ", reading a new one" end
 	if wait > 0 then return scan .. string.format(", next one possible in %d min", math.ceil(wait / 60)) end
-	return scan .. ", next one at the auction house"
+	return scan .. ", next one when you click Full scan at the auction house"
 end
 
 -- The full scan, the priority list and the searches still to come, in a line.
@@ -800,6 +891,14 @@ local MAX_LINES = 20
 function Auction.Command(rest)
 	local word, arg = strtrim(tostring(rest or "")):lower():match("^(%S*)%s*(.-)$")
 	if word == "panel" then return PanelCommand(arg) end
+	if word == "tooltip" or word == "tooltips" then return ns.TooltipPrices(arg) end
+	if word == "scan" then
+		local ok, why = WantScan()
+		if not ok then return ns.Print(why) end
+		local safe, waiting = Safe()
+		ns.Print("Taking a full scan of the auction house" .. (safe and "." or (" (" .. waiting .. ").")))
+		return
+	end
 	if visit then
 		local count = Again()
 		ns.Print(State(visit.priority))
@@ -908,13 +1007,12 @@ ns.RegisterReceiver("auctionWatch", function(payload)
 	end
 end)
 ns.RegisterSection(ns.Kinds.KNOWLEDGE, "auction", Section)
-ns.RegisterCommand("prices", "/mcp prices [panel on, off] - the auction prices your AI has: the full scan, the "
-	.. "priority list, and at the auction house, look the list up again; panel: the status panel there", Auction.Command)
+ns.RegisterCommand("prices", "/mcp prices [scan] [panel on, off] [tooltip on, off] - the auction prices your AI has: "
+	.. "the full scan, the priority list, and at the auction house, look the list up again; scan: take a full scan "
+	.. "there, like the Full scan button (the game allows one every 15 minutes); panel: the status panel and that "
+	.. "button; tooltip: the auction price on item tooltips", Auction.Command)
 ns.OnLogin(function()
-	C_Timer.NewTicker(STEP_INTERVAL, function()
-		local ok, err = pcall(Step)
-		if not ok then Report(err) end
-	end)
+	C_Timer.NewTicker(STEP_INTERVAL, StepNow)
 end)
 
 local AUCTIONEER = Enum.PlayerInteractionType and Enum.PlayerInteractionType.Auctioneer or 21
@@ -936,6 +1034,7 @@ for _, event in ipairs({
 	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "PLAYER_INTERACTION_MANAGER_FRAME_SHOW",
 	"PLAYER_INTERACTION_MANAGER_FRAME_HIDE", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
 	"AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", "AUCTION_HOUSE_THROTTLED_MESSAGE_SENT", "REPLICATE_ITEM_LIST_UPDATE",
+	"AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
 }) do
 	pcall(events.RegisterEvent, events, event)
 end
@@ -950,6 +1049,8 @@ events:SetScript("OnEvent", function(_, event, arg1)
 		Result(arg1.itemID, ReadItems, arg1)
 	elseif event == "AUCTION_HOUSE_THROTTLED_MESSAGE_SENT" then
 		table.insert(messages, GetTime())
+	elseif event == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then
+		StepNow()
 	elseif event == "REPLICATE_ITEM_LIST_UPDATE" then
 		local ok, err = pcall(StartRead)
 		if not ok then Report(err) end
@@ -1507,6 +1608,19 @@ local function Variants(realm, itemID)
 	return tonumber(k), list, unknown
 end
 
+-- For the tooltips: one suffix (SuffixKey) of a gear item as the last full scan that saw the item listed had it,
+-- { price, listed, at, src }; nil if it kept none of that suffix (it keeps the cheapest few).
+function Auction.SuffixPrice(itemID, key)
+	local realm = Realm()
+	local k, list = Variants(realm, itemID)
+	local scan = k and realm.scans[k]
+	if not scan then return nil end
+	for _, v in ipairs(list) do
+		if v.suffix == key then return { price = v.price, listed = v.listed, at = scan.at, src = "scan" } end
+	end
+	return nil
+end
+
 local function Cached(itemID)
 	local ok, cached = pcall(C_Item.IsItemDataCachedByID, itemID)
 	return ok and cached
@@ -2048,10 +2162,17 @@ end)
 -- still to search. Our own frame, parented to UIParent and only anchored to Blizzard's window. The code above calls
 -- Notify when something changes; the panel redraws from a timer, at most every REDRAW_EVERY seconds, so the scan
 -- reader's frame budget stays its own. /mcp prices panel off hides it (WowMCPDB.auctionPanel, for the account).
+--
+-- At its right, in the window's corner, the Full scan button (WowMCPAuctionScanButton, ours too): there for as long
+-- as Blizzard's window shows, as full scans are only taken when the player clicks it (or types /mcp prices scan).
+-- Greyed out while one is under way, and until the game allows the next, which its label counts down to. Hidden
+-- with the panel.
 
 local REDRAW_EVERY = 0.25 -- seconds
 local HOLD, FADE = 4, 1.5 -- seconds "Prices up to date" stays, then fades out over
-local PANEL_MIN, PANEL_MAX, PANEL_PAD = 220, 460, 6 -- width: it grows with its line, right of the window's tabs
+local PANEL_MIN, PANEL_MAX, PANEL_PAD = 220, 440, 6 -- width: it grows with its line, right of the window's tabs
+local UNDER_X, UNDER_Y, GAP = -6, -10, 4 -- from the window's bottom right corner; between the button and the panel
+local SCAN_LABEL, SCAN_IN, SCAN_BUSY = "Full scan", "Full scan in %d min", "Scanning…"
 local MAX_QUEUE_LINES = 8 -- per group, in the tooltip
 local COLORS = { scan = { 0.3, 0.6, 1 }, search = { 1, 0.82, 0 }, paused = { 0.5, 0.5, 0.5 }, done = { 0.25, 0.8, 0.25 },
 	problem = { 1, 0.3, 0.3 } }
@@ -2059,6 +2180,7 @@ local WHY = { goal = "goal", plan = "plan", watch = "watched", asked = "asked ab
 	bank = "in your bank" }
 
 local panel -- the frame, made the first time it shows
+local button -- the Full scan button, the same
 local draw = { at = 0 } -- pending: a redraw is coming; at: the last one; idleAt: since when nothing's going on
 
 local function PanelSaved()
@@ -2105,7 +2227,7 @@ local function Queue(realm, order)
 		local group = p.ai and q.ai or q.bags
 		if visit.searched[p.item] then
 			group.done, group.all = group.done + 1, group.all + 1
-		elseif Due(realm, p.item) then
+		elseif Due(realm, p.item, p.ai) then
 			group.all, q.left = group.all + 1, q.left + 1
 			if order then order[#order + 1] = { p = p, at = Checked(realm, p.item), i = i } end
 		end
@@ -2153,8 +2275,6 @@ local function Done()
 	if visit.scanned then return string.format("Full scan: %s items · prices up to date", Thousands(visit.scanned)) end
 	local text = "Prices up to date"
 	if visit.scan and visit.scan.state == "refused" then text = text .. " · the game didn't send a full scan" end
-	local wait = Asked() + SCAN_INTERVAL - time()
-	if wait > 0 then text = text .. string.format(" · next full scan possible in %d min", math.ceil(wait / 60)) end
 	return text
 end
 
@@ -2166,7 +2286,7 @@ local function Now()
 	end
 	if visit.scan and visit.scan.state == "asked" then return "Full scan: waiting for the game…", 0, COLORS.scan end
 	local realm = Realm()
-	local q, scan = Queue(realm), ScanAllowed()
+	local q, scan = Queue(realm), ScanWanted()
 	if scan or q.left > 0 or current then
 		local all = q.ai.all + q.bags.all
 		local done = all > 0 and (q.ai.done + q.bags.done) / all or 0
@@ -2175,6 +2295,10 @@ local function Now()
 				or string.format("%d price%s left", q.left, q.left == 1 and "" or "s")), done, COLORS.paused
 		end
 		if scan then return "Full scan: asking the game…", 0, COLORS.scan end
+		if not current and Auction.held and Auction.held() then
+			return string.format("Waiting for your shopping list's Buy button · %d price%s left", q.left,
+				q.left == 1 and "" or "s"), done, COLORS.paused
+		end
 		local parts = {}
 		if q.ai.all > 0 then parts[#parts + 1] = string.format("watched %d/%d", q.ai.done, q.ai.all) end
 		if q.bags.all > 0 then parts[#parts + 1] = string.format("bags %d/%d", q.bags.done, q.bags.all) end
@@ -2242,9 +2366,101 @@ local function Tooltip(f)
 	GameTooltip:Show()
 end
 
--- Under the window at its right: its tabs hang under the left side, and nothing else of it is there but the corner
--- of its frame, 8 px down on Forever (Camelot/NineSliceLayoutOverrides.lua). Without Blizzard's window (another
--- addon's instead), at the top of the screen.
+-- The Full scan button's label, and whether it can be clicked: not while one is under way, nor before the game
+-- allows the next one.
+local function ScanButtonState()
+	if Scanning() or ScanWanted() then return SCAN_BUSY, false end
+	local wait = Asked() + SCAN_INTERVAL - time()
+	if wait > 0 then return string.format(SCAN_IN, math.ceil(wait / 60)), false end
+	return SCAN_LABEL, C_AuctionHouse.ReplicateItems ~= nil
+end
+
+local function ScanTooltip(b)
+	GameTooltip:SetOwner(b, "ANCHOR_TOP")
+	GameTooltip:SetText("Full scan", 1, 0.82, 0)
+	TipLine(string.format("Reads every auction at once, so your AI has the price of every item. Only when you click "
+		.. "here: the game allows one every %d minutes.", SCAN_INTERVAL / 60))
+	TipLine((LastScan():gsub("^%l", string.upper)) .. ".")
+	local wait = Asked() + SCAN_INTERVAL - time()
+	if ScanWanted() then
+		TipLine(Safe() and "Asking the game…" or "It starts once you're back on the Browse view.", 1, 1, 1)
+	elseif Scanning() then
+		TipLine("A new one is under way.", 1, 1, 1)
+	elseif wait > 0 then
+		if visit.scan and visit.scan.state == "refused" then
+			TipLine("The game didn't send the one asked for (another addon's may have used it up).")
+		end
+		TipLine(string.format("The next one is possible in %d min.", math.ceil(wait / 60)), 1, 1, 1)
+	elseif C_AuctionHouse.ReplicateItems then
+		TipLine("Click to take one now.", 0.25, 0.8, 0.25)
+	end
+	GameTooltip:Show()
+end
+
+local function CreateScanButton()
+	local ok, b = pcall(CreateFrame, "Button", "WowMCPAuctionScanButton", UIParent, "UIPanelButtonTemplate")
+	if not ok then
+		-- No such template here: a label on a dark box, like the panel.
+		b = CreateFrame("Button", "WowMCPAuctionScanButton", UIParent)
+		local bg = b:CreateTexture(nil, "BACKGROUND")
+		bg:SetAllPoints()
+		bg:SetColorTexture(0, 0, 0, 0.6)
+	end
+	b:SetNormalFontObject("GameFontNormalSmall")
+	b:SetHighlightFontObject("GameFontHighlightSmall")
+	b:SetDisabledFontObject("GameFontDisableSmall")
+	b:SetText(string.format(SCAN_IN, SCAN_INTERVAL / 60)) -- its widest label: it doesn't change size
+	b.wide = math.max(110, math.ceil(b:GetTextWidth() or 0) + 24)
+	b:SetSize(b.wide, 24)
+	b:SetClampedToScreen(true)
+	b:SetMotionScriptsWhileDisabled(true) -- the tooltip says when the next one can be
+	b:SetScript("OnClick", function()
+		pcall(PlaySound, SOUNDKIT and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON or 856)
+		local wanted, why = WantScan()
+		if not wanted then ns.Print(why) end
+	end)
+	b:SetScript("OnEnter", function(self)
+		self.hovered = true
+		if visit then ScanTooltip(self) end
+	end)
+	b:SetScript("OnLeave", function(self)
+		self.hovered = nil
+		GameTooltip:Hide()
+	end)
+	return b
+end
+
+local function HideButton()
+	if not button then return end
+	button:Hide()
+	if button.hovered then
+		button.hovered = nil
+		GameTooltip:Hide()
+	end
+end
+
+-- In the corner under Blizzard's window, and only with it: nothing is asked of the game without it (Safe).
+local function DrawButton()
+	local ah = AuctionHouseFrame
+	if not (ah and ah:IsShown()) then return HideButton() end
+	button = button or CreateScanButton()
+	local b = button
+	if b.anchoredTo ~= ah then
+		b.anchoredTo = ah
+		b:ClearAllPoints()
+		b:SetPoint("TOPRIGHT", ah, "BOTTOMRIGHT", UNDER_X, UNDER_Y)
+		b:SetFrameStrata(ah:GetFrameStrata())
+	end
+	local label, enabled = ScanButtonState()
+	b:SetText(label)
+	b:SetEnabled(enabled)
+	b:Show()
+	if b.hovered then ScanTooltip(b) end
+end
+
+-- Under the window at its right, left of the Full scan button: its tabs hang under the left side, and nothing else
+-- of it is there but the corner of its frame, 8 px down on Forever (Camelot/NineSliceLayoutOverrides.lua). Without
+-- Blizzard's window (another addon's instead), at the top of the screen.
 local function Anchor(f)
 	local ah = AuctionHouseFrame
 	local to = ah and ah:IsShown() and ah or UIParent
@@ -2255,7 +2471,7 @@ local function Anchor(f)
 		f:SetPoint("TOP", UIParent, "TOP", 0, -40)
 		f:SetFrameStrata("MEDIUM")
 	else
-		f:SetPoint("TOPRIGHT", ah, "BOTTOMRIGHT", -6, -10)
+		f:SetPoint("TOPRIGHT", ah, "BOTTOMRIGHT", UNDER_X - (button and button.wide + GAP or 0), UNDER_Y)
 		f:SetFrameStrata(ah:GetFrameStrata())
 	end
 end
@@ -2311,12 +2527,14 @@ local function Hide()
 			GameTooltip:Hide()
 		end
 	end
+	HideButton()
 	draw.idleAt = nil
 end
 
 local function Draw()
 	draw.at = GetTime()
 	if not visit or PanelSaved().hidden then return Hide() end
+	DrawButton()
 	local text, fill, color, idle = Now()
 	if not idle then
 		draw.idleAt = nil
@@ -2349,7 +2567,7 @@ end
 function Notify()
 	if not visit then
 		-- Gone with the window; also when it had faded out, so the next visit starts afresh.
-		if draw.idleAt or (panel and panel:IsShown()) then Hide() end
+		if draw.idleAt or (panel and panel:IsShown()) or (button and button:IsShown()) then Hide() end
 		return
 	end
 	if draw.pending then return end
@@ -2368,10 +2586,11 @@ function PanelCommand(arg)
 		Notify()
 	end
 	if PanelSaved().hidden then
-		ns.Print("The auction house status panel is off. /mcp prices panel on brings it back.")
+		ns.Print("The auction house status panel and its Full scan button are off (/mcp prices scan takes a full scan "
+			.. "without it). /mcp prices panel on brings them back.")
 	else
 		ns.Print("The auction house status panel is on: under the auction house window, what's being looked up and "
-			.. "how much is left. /mcp prices panel off hides it.")
+			.. "how much is left, and the Full scan button. /mcp prices panel off hides them.")
 	end
 end
 

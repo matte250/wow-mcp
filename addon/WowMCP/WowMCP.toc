@@ -26,6 +26,7 @@ Areas.lua
 Plans.lua
 Goals.lua
 Auction.lua
+Shopping.lua
 Reminders.lua
 Tooltips.lua
 Glow.lua

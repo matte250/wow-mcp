@@ -165,7 +165,8 @@ local function Install()
 	end
 	function C_QuestLog.GetTitleForQuestID(questID)
 		local quest = client.questLog[questID] or InBaseLog(questID)
-		return quest and quest.title
+		if quest then return quest.title end
+		return base.GetTitleForQuestID(questID) -- one the client knows by ID (quests.lua)
 	end
 	C_QuestLog.IsQuestFlaggedCompleted = Flagged
 	function C_QuestLog.GetAllCompletedQuestIDs()

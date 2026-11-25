@@ -1308,6 +1308,24 @@ def test_chat_lines_keep_items_whole():
     assert "{item:<id>}" in SYSTEM_PROMPT and "{item:<id>:<name>}" in SYSTEM_PROMPT
 
 
+def test_chat_lines_keep_quests_and_spells_whole():
+    answer = ("No, just three. Wowhead's page for {quest:1053:In the Name of the Light} lists no changes, and "
+              "{quest:1048:Into The Scarlet Monastery} comes first. Bring {item:2318:Light Leather} for {quest:20}. "
+              "Train {spell:13549:Serpent Sting - Rank 2} and {spell:133} first.")
+    tokens = item_text.TOKEN.findall(answer)
+    assert len(tokens) == 6
+    for width in (20, 30, 45, 80, 250):
+        lines = chat_lines(answer, width=width, limit=20)
+        assert item_text.TOKEN.findall("\n".join(lines)) == tokens, (width, lines)
+    # Cut short: a quest that doesn't fit is left out rather than cut.
+    for width in range(20, 60):
+        for line in chat_lines(answer, width=width, limit=2):
+            rest = item_text.TOKEN.sub("", line)
+            assert "{quest:" not in rest and "{spell:" not in rest and "\ue000" not in line, (width, line)
+    assert "{quest:<id>}" in SYSTEM_PROMPT and "{quest:<id>:<name>}" in SYSTEM_PROMPT
+    assert "{spell:<id>}" in SYSTEM_PROMPT and "{spell:<id>:<name>}" in SYSTEM_PROMPT
+
+
 def test_only_one_bridge_per_game(tmp_path):
     from wow_mcp import bridge
 

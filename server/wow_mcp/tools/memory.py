@@ -86,7 +86,7 @@ def when(entry: memory.Entry, now: float) -> str:
 
 def excerpt(text: str, looked_for: list[str], size: int = SHOWN) -> str:
     """At most `size` characters of an answer: its start, or the part around the first word looked
-    for when that's further in. "…" marks what's left out; items are never cut."""
+    for when that's further in. "…" marks what's left out; items, quests and spells are never cut."""
     if len(text) <= size:
         return text
     hits = [m.start() for w in looked_for if (m := memory.word(w).search(text))]
@@ -94,7 +94,7 @@ def excerpt(text: str, looked_for: list[str], size: int = SHOWN) -> str:
         return item_text.shorten(text, size)
     target = min(min(hits) - size // 4, len(text) - size + 1)  # some of what comes before it, and fill the room
     start = max(text.rfind(" ", 0, target), text.rfind("\n", 0, target)) + 1
-    for match in item_text.ITEM.finditer(text):
+    for match in item_text.TOKEN.finditer(text):
         if match.start() < start < match.end():
             start = match.start()
     return "…" + item_text.shorten(text[start:], size - 1)

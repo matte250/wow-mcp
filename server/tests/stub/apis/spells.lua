@@ -4,7 +4,7 @@
 -- player.lua's level 12 Dwarf Hunter.
 
 -- Spells by ID: { name, rank (the subtext), passive, level, cost = { power, amount }, cast (ms), range = { min, max },
--- cooldown (s), desc, uncached, loadTime }. An uncached spell has no description until something loads it.
+-- cooldown (s), desc, uncached, loadTime, icon, shownIcon }. An uncached spell has no description until something loads it.
 -- Talents' desc has %d for the per-rank value (per).
 client.spells = {
 	[6603] = { name = "Attack" },
@@ -45,6 +45,8 @@ client.spells = {
 	[133] = { name = "Fireball", rank = "Rank 1", cost = { "MANA", 30 }, cast = 1500, range = { 0, 35 }, level = 1,
 		desc = "Hurls a fiery ball that causes 16 to 25 Fire damage and an additional 2 Fire damage over 4 sec." },
 	[5019] = { name = "Shoot", range = { 0, 30 }, uncached = true, loadTime = 20, desc = "Shoot with a wand." },
+	-- With an icon of its own, and one that overrides it for this character (what the action bar shows).
+	[5176] = { name = "Wrath", rank = "Rank 1", icon = 136006, shownIcon = 135753 },
 }
 
 -- The spellbook as the client lists it: skill lines (the tabs, in order) { name, hide, guild, items }, the
@@ -236,8 +238,14 @@ C_Spell = {
 		local spell = client.spells[spellID]
 		if not spell then return nil end
 		local range = spell.range or { 0, 0 }
-		return { name = spell.name, iconID = 136243, originalIconID = 136243, castTime = spell.cast or 0,
+		local icon = spell.icon or 136243
+		return { name = spell.name, iconID = spell.shownIcon or icon, originalIconID = icon, castTime = spell.cast or 0,
 			minRange = range[1], maxRange = range[2], spellID = spellID }
+	end,
+	-- A spell link as the game makes it; nothing for a spell it doesn't know.
+	GetSpellLink = function(spellID)
+		local spell = client.spells[spellID]
+		if spell then return string.format("|cff71d5ff|Hspell:%d:0|h[%s]|h|r", spellID, spell.name) end
 	end,
 	GetSpellSubtext = function(spellID)
 		local spell = client.spells[spellID]

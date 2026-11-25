@@ -51,6 +51,15 @@ client.items[3562] = { name = "Belt of Vindication", quality = 2, level = 28, cl
 client.items[1264] = { name = "Headbasher", quality = 2, level = 28, class = 2, subclass = 1, slot = "INVTYPE_2HWEAPON" }
 client.items[929] = { name = "Healing Potion", quality = 1, level = 22, class = 0 }
 
+-- Quests that aren't in the log, as the client knows them by ID (what {quest:<id>} in AI text names). An
+-- uncached one has no title until something asks the client to load it; then it's there loadTime
+-- seconds later (default: the next frame), as on the real client.
+client.quests = {
+	[1053] = { title = "In the Name of the Light", level = 40 },
+	[1048] = { title = "Into The Scarlet Monastery", level = 42, uncached = true, loadTime = 0.5 },
+	[1049] = { title = "Compendium of the Fallen", level = 38, uncached = true },
+}
+
 -- The quest selected in the quest log (0: none). The reward functions read that one when called
 -- without a questID, as the quest log's own panel calls them.
 client.selectedQuest = 0
@@ -75,6 +84,27 @@ local function LoadRewards(questID)
 			rewards.unloaded = nil
 			client.Fire("QUEST_DATA_LOAD_RESULT", questID, true)
 		end)
+	end
+end
+
+local function InLog(questID)
+	for _, entry in ipairs(client.questLog) do
+		if not entry.isHeader and entry.questID == questID then return entry end
+	end
+end
+
+-- Loads a quest: QUEST_DATA_LOAD_RESULT says when, or that there's no such quest.
+local function LoadQuest(questID)
+	LoadRewards(questID)
+	local quest = client.quests[questID]
+	if quest and quest.uncached and not quest.loading then
+		quest.loading = true
+		C_Timer.After(quest.loadTime or 0, function()
+			quest.uncached, quest.loading = nil, nil
+			client.Fire("QUEST_DATA_LOAD_RESULT", questID, true)
+		end)
+	elseif not quest and not InLog(questID) and not client.questRewards[questID] then
+		C_Timer.After(0, function() client.Fire("QUEST_DATA_LOAD_RESULT", questID, false) end)
 	end
 end
 
@@ -114,14 +144,27 @@ C_QuestLog = {
 	-- Returns nothing for a quest that isn't in the log.
 	GetQuestObjectives = function(questID) return Copy(client.questObjectives[questID]) end,
 	GetQuestTagInfo = function(questID) return Copy(tags[questID]) end,
+	-- A quest's title, in the log or not; nothing until the client has loaded it.
+	GetTitleForQuestID = function(questID)
+		local quest = InLog(questID) or client.quests[questID]
+		return quest and not quest.uncached and quest.title or nil
+	end,
 	GetSelectedQuest = function() return client.selectedQuest end,
 	SetSelectedQuest = function(questID) client.selectedQuest = questID end,
 	ShouldShowQuestRewards = function(questID)
 		local rewards = client.questRewards[questID]
 		return not (rewards and rewards.hidden)
 	end,
-	RequestLoadQuestByID = LoadRewards,
+	RequestLoadQuestByID = LoadQuest,
 }
+
+-- A quest link as the game makes it; none for a quest the client hasn't loaded.
+function GetQuestLink(questID)
+	local title = C_QuestLog.GetTitleForQuestID(questID)
+	if not title then return nil end
+	local quest = InLog(questID) or client.quests[questID] or {}
+	return string.format("|cffffff00|Hquest:%d:%d|h[%s]|h|r", questID, quest.level or 1, title)
+end
 C_TaskQuest = { RequestPreloadRewardData = LoadRewards }
 
 -- The reward functions: the questID is optional (see client.selectedQuest).
